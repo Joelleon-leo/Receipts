@@ -9,12 +9,17 @@
     "build": "tsc",
     "dev": "tsx src/x402Server.ts",
     "test:hcs": "tsx src/test-hcs.ts",
-    "test:x402": "tsx src/test-x402.ts"
+    "test:x402": "tsx src/test-x402.ts",
+    "test:grader": "tsx src/test-grader.ts",
+    "test:ens": "tsx src/test-ens.ts",
+    "test:buyer": "tsx src/test-buyer.ts",
+    "seed:clean": "tsx src/seed-clean-rounds.ts"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@ensdomains/cli": "https://pkg.pr.new/ensdomains/ens-cli/@ensdomains/cli@main",
     "@hashgraph/sdk": "^2.81.0",
     "@x402/core": "^2.33.0",
     "@x402/express": "^2.33.0",

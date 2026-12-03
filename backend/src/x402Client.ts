@@ -1,7 +1,9 @@
 import { x402Client } from "@x402/core/client";
 import { decodePaymentResponseHeader } from "@x402/core/http";
+import type { Network } from "@x402/core/types";
 import { wrapFetchWithPayment } from "@x402/fetch";
 import {
+  HBAR_ASSET_ID,
   HEDERA_TESTNET_CAIP2,
   PrivateKey as X402HederaPrivateKey,
   createClientHederaSigner,
@@ -59,10 +61,24 @@ export function createHederaX402Fetch(): typeof globalThis.fetch {
     network: HEDERA_TESTNET_CAIP2,
   });
 
-  const client = new x402Client().register(
-    HEDERA_TESTNET_CAIP2,
-    new ExactHederaScheme(signer)
-  );
+  const client = x402Client.fromConfig({
+    schemes: [
+      {
+        network: HEDERA_TESTNET_CAIP2 as Network,
+        client: new ExactHederaScheme(signer),
+      },
+    ],
+    spendControls: {
+      allowedAssets: [
+        {
+          network: HEDERA_TESTNET_CAIP2 as Network,
+          asset: HBAR_ASSET_ID,
+          // Guardrail: cap single x402 payment at 1 HBAR (100,000,000 tinybars)
+          maxAmountPerPayment: "100000000",
+        },
+      ],
+    },
+  });
 
   return wrapFetchWithPayment(globalThis.fetch, client);
 }

@@ -2,12 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  AccountBalanceQuery,
+  AccountCreateTransaction,
   AccountId,
   Client,
+  Hbar,
   PrivateKey,
   TopicCreateTransaction,
   TopicMessageSubmitTransaction,
+  Transaction,
+  TransactionId,
+  type TransactionReceipt,
 } from "@hashgraph/sdk";
 import { getDataDir, getHederaConfig } from "./config.js";
 import type {
@@ -51,20 +55,69 @@ export function createHederaClient(): { client: Client; accountId: AccountId; pr
   const privateKey = parseHederaPrivateKey(cfg.privateKey);
   const client = Client.forTestnet();
   client.setOperator(accountId, privateKey);
+  client.setMaxAttempts(25);
+  client.setMaxNodeAttempts(2);
+  client.setNodeMinBackoff(200);
+  client.setNodeMaxBackoff(2000);
   return { client, accountId, privateKey };
 }
 
-export async function getHederaHbarBalance(): Promise<{ accountId: string; hbars: string }> {
-  const { client, accountId } = createHederaClient();
-  try {
-    const balance = await new AccountBalanceQuery().setAccountId(accountId).execute(client);
-    return {
-      accountId: accountId.toString(),
-      hbars: balance.hbars.toString(),
-    };
-  } finally {
-    client.close();
+/**
+ * Shared Hedera transaction executor with fresh TransactionId generation on retries,
+ * eliminating BUSY / DUPLICATE_TRANSACTION precheck collisions on Testnet.
+ */
+export async function executeHederaTxWithRetry<T extends Transaction>(
+  buildTx: () => T,
+  maxAttempts = 4
+): Promise<{ transactionId: string; receipt: TransactionReceipt }> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const { client, accountId } = createHederaClient();
+    try {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+      }
+      const tx = buildTx();
+      tx.setTransactionId(TransactionId.generate(accountId));
+      const response = await tx.execute(client);
+      const receipt = await response.getReceipt(client);
+      return {
+        transactionId: response.transactionId.toString(),
+        receipt,
+      };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryable =
+        msg.includes("DUPLICATE_TRANSACTION") ||
+        msg.includes("BUSY") ||
+        msg.includes("PLATFORM_TRANSACTION_NOT_CREATED");
+      if (!retryable || attempt === maxAttempts - 1) {
+        throw err;
+      }
+    } finally {
+      client.close();
+    }
   }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+export async function getHederaHbarBalance(): Promise<{ accountId: string; hbars: string }> {
+  const cfg = getHederaConfig();
+  const url = `${MIRROR_NODE_BASE}/accounts/${encodeURIComponent(cfg.accountId)}`;
+  const res = await fetch(url, { headers: { accept: "application/json" } });
+  if (!res.ok) {
+    throw new Error(`Mirror Node balance lookup failed (${res.status}): ${await res.text()}`);
+  }
+  const data = (await res.json()) as { account?: string; balance?: { balance?: number } };
+  const tinybars = data.balance?.balance ?? 0;
+  const hbars = (tinybars / 100_000_000).toFixed(4);
+  return {
+    accountId: data.account ?? cfg.accountId,
+    hbars: `${hbars} ℏ`,
+  };
 }
 
 function getHcsStatePath(): string {
@@ -84,6 +137,56 @@ function saveTopicState(state: HcsStateFile): void {
   fs.writeFileSync(getHcsStatePath(), JSON.stringify(state, null, 2), "utf8");
 }
 
+interface SellerWalletFile {
+  accountId: string;
+  privateKeyHex: string;
+  evmAddress: string;
+  createdAtIso: string;
+}
+
+/**
+ * Ensures x402 payments settle to a distinct Hedera Testnet seller account
+ * (Hedera exact scheme rejects self-transfers where payer === payTo).
+ */
+export async function ensureSellerTreasuryAccount(): Promise<string> {
+  const cfg = getHederaConfig();
+  const envPayTo = process.env.X402_PAY_TO_ACCOUNT?.trim();
+  if (envPayTo && envPayTo !== cfg.accountId) {
+    return envPayTo;
+  }
+
+  const walletPath = path.join(getDataDir(), "seller-wallet.json");
+  if (fs.existsSync(walletPath)) {
+    const saved = JSON.parse(fs.readFileSync(walletPath, "utf8")) as Partial<SellerWalletFile>;
+    if (saved.accountId && saved.accountId !== cfg.accountId) {
+      return saved.accountId;
+    }
+  }
+
+  const sellerKey = PrivateKey.generateECDSA();
+  const { receipt } = await executeHederaTxWithRetry(
+    () =>
+      new AccountCreateTransaction({
+        key: sellerKey.publicKey,
+        initialBalance: new Hbar(2),
+        accountMemo: "Receipts Signal Seller Treasury",
+      })
+  );
+  if (!receipt.accountId) {
+    throw new Error("AccountCreateTransaction did not return a seller accountId.");
+  }
+  const accountId = receipt.accountId.toString();
+  fs.mkdirSync(getDataDir(), { recursive: true });
+  const record: SellerWalletFile = {
+    accountId,
+    privateKeyHex: `0x${sellerKey.toStringRaw()}`,
+    evmAddress: `0x${sellerKey.publicKey.toEvmAddress()}`,
+    createdAtIso: new Date().toISOString(),
+  };
+  fs.writeFileSync(walletPath, JSON.stringify(record, null, 2), "utf8");
+  return accountId;
+}
+
 export function buildHashScanTxUrl(transactionIdOrHash: string): string {
   return `https://hashscan.io/testnet/transaction/${encodeURIComponent(transactionIdOrHash)}`;
 }
@@ -98,32 +201,26 @@ export async function createHcsTopic(memo = "Receipts Verifiable Signal Audit Lo
   hashScanTopicUrl: string;
   hashScanTxUrl: string;
 }> {
-  const { client } = createHederaClient();
-  try {
-    const tx = new TopicCreateTransaction().setTopicMemo(memo);
-    const response = await tx.execute(client);
-    const receipt = await response.getReceipt(client);
-    if (!receipt.topicId) {
-      throw new Error("Hedera TopicCreateTransaction succeeded without returning a topicId.");
-    }
-    const topicId = receipt.topicId.toString();
-    const transactionId = response.transactionId.toString();
-
-    saveTopicState({
-      topicId,
-      createdAtIso: new Date().toISOString(),
-      createTxId: transactionId,
-    });
-
-    return {
-      topicId,
-      transactionId,
-      hashScanTopicUrl: buildHashScanTopicUrl(topicId),
-      hashScanTxUrl: buildHashScanTxUrl(transactionId),
-    };
-  } finally {
-    client.close();
+  const { transactionId, receipt } = await executeHederaTxWithRetry(
+    () => new TopicCreateTransaction().setTopicMemo(memo)
+  );
+  if (!receipt.topicId) {
+    throw new Error("Hedera TopicCreateTransaction succeeded without returning a topicId.");
   }
+  const topicId = receipt.topicId.toString();
+
+  saveTopicState({
+    topicId,
+    createdAtIso: new Date().toISOString(),
+    createTxId: transactionId,
+  });
+
+  return {
+    topicId,
+    transactionId,
+    hashScanTopicUrl: buildHashScanTopicUrl(topicId),
+    hashScanTxUrl: buildHashScanTxUrl(transactionId),
+  };
 }
 
 export async function ensureHcsTopicId(): Promise<string> {
@@ -164,16 +261,19 @@ export function parseConsensusTimestampMs(consensusTimestamp: string): number {
 async function waitForMirrorSequence(
   topicId: string,
   sequenceNumber: number,
-  maxAttempts = 10,
+  maxAttempts = 12,
   delayMs = 1500
 ): Promise<MirrorTopicMessage | null> {
+  const url = `${MIRROR_NODE_BASE}/topics/${encodeURIComponent(topicId)}/messages/${sequenceNumber}`;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const msgs = await fetchMirrorTopicMessages(topicId, {
-      sequenceGt: Math.max(0, sequenceNumber - 1),
-      limit: 10,
-    });
-    const match = msgs.find((m) => m.sequenceNumber === sequenceNumber);
-    if (match) return match;
+    const res = await fetch(url, { headers: { accept: "application/json" } });
+    if (res.ok) {
+      const row = (await res.json()) as RawMirrorTopicMessage;
+      return parseMirrorMessageRow(row);
+    }
+    if (res.status !== 404) {
+      throw new Error(`Mirror Node HTTP ${res.status} polling message #${sequenceNumber}: ${await res.text()}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
   return null;
@@ -184,41 +284,32 @@ export async function submitHcsMessage(
   payload: HcsMessagePayload,
   options: { waitForMirror?: boolean } = {}
 ): Promise<HcsSubmitResult> {
-  const { client } = createHederaClient();
-  try {
-    const serialized = JSON.stringify(payload);
-    const tx = new TopicMessageSubmitTransaction({
-      topicId,
-      message: serialized,
-    });
-    const response = await tx.execute(client);
-    const receipt = await response.getReceipt(client);
-    const sequenceNumber = Number(receipt.topicSequenceNumber?.toString() ?? "0");
-    const transactionId = response.transactionId.toString();
+  const serialized = JSON.stringify(payload);
+  const { transactionId, receipt } = await executeHederaTxWithRetry(
+    () => new TopicMessageSubmitTransaction({ topicId, message: serialized })
+  );
+  const sequenceNumber = Number(receipt.topicSequenceNumber?.toString() ?? "0");
 
-    let consensusTimestamp: string | null = null;
-    let consensusMs: number | null = null;
+  let consensusTimestamp: string | null = null;
+  let consensusMs: number | null = null;
 
-    if (options.waitForMirror !== false && sequenceNumber > 0) {
-      const mirrorMsg = await waitForMirrorSequence(topicId, sequenceNumber);
-      if (mirrorMsg) {
-        consensusTimestamp = mirrorMsg.consensusTimestamp;
-        consensusMs = mirrorMsg.consensusMs;
-      }
+  if (options.waitForMirror !== false && sequenceNumber > 0) {
+    const mirrorMsg = await waitForMirrorSequence(topicId, sequenceNumber);
+    if (mirrorMsg) {
+      consensusTimestamp = mirrorMsg.consensusTimestamp;
+      consensusMs = mirrorMsg.consensusMs;
     }
-
-    return {
-      topicId,
-      sequenceNumber,
-      transactionId,
-      consensusTimestamp,
-      consensusMs,
-      hashScanTxUrl: buildHashScanTxUrl(transactionId),
-      hashScanTopicUrl: buildHashScanTopicUrl(topicId),
-    };
-  } finally {
-    client.close();
   }
+
+  return {
+    topicId,
+    sequenceNumber,
+    transactionId,
+    consensusTimestamp,
+    consensusMs,
+    hashScanTxUrl: buildHashScanTxUrl(transactionId),
+    hashScanTopicUrl: buildHashScanTopicUrl(topicId),
+  };
 }
 
 export async function postCommitToHcs(
@@ -254,24 +345,50 @@ export async function postAgentDecisionToHcs(
   });
 }
 
+interface RawMirrorTopicMessage {
+  sequence_number: number;
+  consensus_timestamp: string;
+  payer_account_id: string;
+  message: string;
+}
+
 interface RawMirrorMessageResponse {
-  messages?: Array<{
-    sequence_number: number;
-    consensus_timestamp: string;
-    payer_account_id: string;
-    message: string;
-  }>;
+  messages?: RawMirrorTopicMessage[];
   links?: { next?: string | null };
+}
+
+function parseMirrorMessageRow(row: RawMirrorTopicMessage): MirrorTopicMessage {
+  const rawText = Buffer.from(row.message, "base64").toString("utf8");
+  const consensusMs = parseConsensusTimestampMs(row.consensus_timestamp);
+  let parsed: HcsMessagePayload | null = null;
+  try {
+    const candidate = JSON.parse(rawText) as Partial<HcsMessagePayload>;
+    if (candidate && typeof candidate.type === "string") {
+      parsed = candidate as HcsMessagePayload;
+    }
+  } catch {
+    parsed = null;
+  }
+
+  return {
+    sequenceNumber: row.sequence_number,
+    consensusTimestamp: row.consensus_timestamp,
+    consensusMs,
+    consensusIso: new Date(consensusMs).toISOString(),
+    payerAccountId: row.payer_account_id,
+    rawText,
+    parsed,
+  };
 }
 
 export async function fetchMirrorTopicMessages(
   topicId: string,
-  options: { limit?: number; sequenceGt?: number } = {}
+  options: { limit?: number; order?: "asc" | "desc" } = {}
 ): Promise<MirrorTopicMessage[]> {
   const params = new URLSearchParams();
   params.set("limit", String(options.limit ?? 100));
-  if (options.sequenceGt !== undefined) {
-    params.set("sequencenumber", `gt:${options.sequenceGt}`);
+  if (options.order) {
+    params.set("order", options.order);
   }
 
   const url = `${MIRROR_NODE_BASE}/topics/${encodeURIComponent(topicId)}/messages?${params.toString()}`;
@@ -281,31 +398,7 @@ export async function fetchMirrorTopicMessages(
   }
 
   const data = (await res.json()) as RawMirrorMessageResponse;
-  const rows = data.messages ?? [];
-
-  return rows.map((row) => {
-    const rawText = Buffer.from(row.message, "base64").toString("utf8");
-    const consensusMs = parseConsensusTimestampMs(row.consensus_timestamp);
-    let parsed: HcsMessagePayload | null = null;
-    try {
-      const candidate = JSON.parse(rawText) as Partial<HcsMessagePayload>;
-      if (candidate && typeof candidate.type === "string") {
-        parsed = candidate as HcsMessagePayload;
-      }
-    } catch {
-      parsed = null;
-    }
-
-    return {
-      sequenceNumber: row.sequence_number,
-      consensusTimestamp: row.consensus_timestamp,
-      consensusMs,
-      consensusIso: new Date(consensusMs).toISOString(),
-      payerAccountId: row.payer_account_id,
-      rawText,
-      parsed,
-    };
-  });
+  return (data.messages ?? []).map(parseMirrorMessageRow);
 }
 
 /**

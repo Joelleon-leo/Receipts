@@ -38,11 +38,94 @@ export function getX402Config() {
   // 1 HBAR = 100_000_000 tinybars
   const priceTinybars = String(Math.round(priceHbar * 100_000_000));
 
+  const rawFacilitatorUrl =
+    process.env.X402_FACILITATOR_URL?.trim() || "https://api.testnet.blocky402.com";
+  // Map marketing site URL -> live testnet facilitator API automatically
+  const facilitatorUrl =
+    rawFacilitatorUrl === "https://blocky402.com" || rawFacilitatorUrl === "https://blocky402.com/"
+      ? "https://api.testnet.blocky402.com"
+      : rawFacilitatorUrl;
+
   return {
-    facilitatorUrl: process.env.X402_FACILITATOR_URL?.trim() || "https://api.testnet.blocky402.com",
+    facilitatorUrl,
     payToAccount: process.env.X402_PAY_TO_ACCOUNT?.trim() || requireEnv("HEDERA_ACCOUNT_ID"),
     priceHbar,
     priceTinybars,
+  };
+}
+
+export function getUniswapConfig() {
+  return {
+    apiKey: requireEnv("UNISWAP_API_KEY"),
+    apiBaseUrl: "https://trade-api.gateway.uniswap.org/v1",
+    baseSepoliaRpcUrl:
+      process.env.BASE_SEPOLIA_RPC_URL?.trim() || "https://sepolia.base.org",
+  };
+}
+
+export function getEvmConfig() {
+  const rawKey = requireEnv("EVM_PRIVATE_KEY");
+  const normalizedKey = (rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`) as `0x${string}`;
+  return {
+    privateKey: normalizedKey,
+    ethSepoliaRpcUrl:
+      process.env.ETH_SEPOLIA_RPC_URL?.trim() || "https://ethereum-sepolia-rpc.publicnode.com",
+    ethSepoliaFallbackRpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
+    baseSepoliaRpcUrl:
+      process.env.BASE_SEPOLIA_RPC_URL?.trim() || "https://sepolia.base.org",
+    baseSepoliaFallbackRpcUrl: "https://sepolia.base.org",
+  };
+}
+
+let cachedSepoliaRpc: string | undefined;
+let cachedBaseSepoliaRpc: string | undefined;
+
+async function pickHealthyRpc(primary: string, fallback: string): Promise<string> {
+  if (!primary || primary === fallback) return fallback;
+  try {
+    const res = await fetch(primary, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+    });
+    if (res.ok) return primary;
+  } catch {
+    // Fall back to public RPC when primary fails or lacks network enablement
+  }
+  return fallback;
+}
+
+export async function getWorkingSepoliaRpcUrl(): Promise<string> {
+  if (cachedSepoliaRpc) return cachedSepoliaRpc;
+  const cfg = getEvmConfig();
+  cachedSepoliaRpc = await pickHealthyRpc(cfg.ethSepoliaRpcUrl, cfg.ethSepoliaFallbackRpcUrl);
+  return cachedSepoliaRpc;
+}
+
+export async function getWorkingBaseSepoliaRpcUrl(): Promise<string> {
+  if (cachedBaseSepoliaRpc) return cachedBaseSepoliaRpc;
+  const cfg = getEvmConfig();
+  cachedBaseSepoliaRpc = await pickHealthyRpc(
+    cfg.baseSepoliaRpcUrl,
+    cfg.baseSepoliaFallbackRpcUrl
+  );
+  return cachedBaseSepoliaRpc;
+}
+
+export function getGroqConfig() {
+  const configured = process.env.GROQ_MODEL?.trim();
+  const candidates = Array.from(
+    new Set([
+      ...(configured ? [configured] : []),
+      "openai/gpt-oss-120b",
+      "qwen/qwen3.8-27b",
+      "openai/gpt-oss-20b",
+    ])
+  );
+  return {
+    apiKey: requireEnv("GROQ_API_KEY"),
+    model: configured || "openai/gpt-oss-120b",
+    modelCandidates: candidates,
   };
 }
 

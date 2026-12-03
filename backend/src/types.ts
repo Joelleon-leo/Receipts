@@ -98,3 +98,90 @@ export interface CommitVerificationResult {
   computedHash: string;
   expectedHash: string;
 }
+
+export interface UniswapQuoteResult {
+  chainId: number;
+  source: "BASE_SEPOLIA" | "ETHEREUM_SEPOLIA" | "ETHEREUM_MAINNET";
+  tokenIn: string;
+  tokenOut: string;
+  amountInWei: string;
+  amountOutRaw: string;
+  ethPriceUsd: number;
+  routing: string;
+  priceImpactPct: number;
+  permitData: {
+    domain: Record<string, unknown>;
+    types: Record<string, Array<{ name: string; type: string }>>;
+    values: Record<string, unknown>;
+  } | null;
+  rawQuote: unknown;
+  fetchedAtIso: string;
+}
+
+export interface UniswapSwapResult {
+  txHash: string;
+  baseScanTxUrl: string;
+  network?: "BASE_SEPOLIA" | "ETHEREUM_SEPOLIA";
+  blockNumber: string;
+  chainId: number;
+  tokenIn: string;
+  tokenOut: string;
+  amountInRaw: string;
+  expectedOutRaw: string;
+  routing: string;
+}
+
+export type WindowVerdict =
+  | "WIN"
+  | "LOSS"
+  | "AUTO_LOSS_NO_REVEAL"
+  | "CHEATER_BACKDATED"
+  | "CHEATER_TAMPERED"
+  | "PENDING";
+
+export interface WindowPriceSnapshot {
+  windowId: string;
+  pair: MarketPair;
+  windowStartMs: number;
+  windowEndMs: number;
+  startPriceUsd: number;
+  endPriceUsd?: number;
+  priceSource: string;
+}
+
+export interface GradedWindowRecord {
+  windowId: string;
+  sellerId: SellerId;
+  ensName: string;
+  pair: MarketPair;
+  windowStartIso: string;
+  windowEndIso: string;
+  startPriceUsd: number | null;
+  endPriceUsd: number | null;
+  actualMovePct: number | null;
+  actualDirection: Direction | "FLAT" | null;
+  predictedDirection: Direction | null;
+  verdict: WindowVerdict;
+  reason: string;
+  commitSequenceNumber: number;
+  commitConsensusIso: string;
+  revealSequenceNumber: number | null;
+  hashScanTopicUrl: string;
+}
+
+export interface SellerScoreSummary {
+  sellerId: SellerId;
+  ensName: string;
+  displayName: string;
+  claimedWinRate: number;
+  verifiedWinRate: number;
+  totalGraded: number;
+  wins: number;
+  losses: number;
+  hiddenLosses: number;
+  cheatCount: number;
+  status: SellerStatus;
+  hcsTopicId: string;
+  hashScanTopicUrl: string;
+  history: GradedWindowRecord[];
+}
