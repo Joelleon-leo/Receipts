@@ -1,0 +1,17 @@
+# Secrets & local env
+.env
+.env.local
+.env.*.local
+
+# Dependencies
+node_modules/
+
+# Build & runtime outputs
+dist/
+.next/
+out/
+*.tsbuildinfo
+
+# Local runtime state / generated keys
+backend/data/
+*.log
