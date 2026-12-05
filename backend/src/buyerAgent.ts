@@ -1,6 +1,7 @@
-import Groq from "groq-sdk";
-import { getEnsParentDomain, getGroqConfig } from "./config.js";
+import type Groq from "groq-sdk";
+import { getEnsParentDomain } from "./config.js";
 import { resolveAllSellersFromEns, type EnsAgentProfile } from "./ens.js";
+import { invokeGroqWithFallback } from "./groqHelper.js";
 import {
   DEFAULT_GUARDRAIL_POLICY,
   evaluateSellerEligibility,
@@ -8,19 +9,27 @@ import {
   type TradeGuardrailPolicy,
 } from "./guardrails.js";
 import { ensureHcsTopicId, postAgentDecisionToHcs } from "./hcs.js";
-import { executeSaucerSwapTrade, getSaucerSwapQuote, type SaucerSwapTradeResult } from "./saucerswap.js";
-import type { HcsSubmitResult, MarketPair, UniswapSwapResult } from "./types.js";
-import { executeUniswapSwapBaseSepolia, fetchUniswapEthUsdcPrice } from "./uniswap.js";
+import {
+  executeSaucerSwapTrade,
+  getHederaBalances,
+  getSaucerSwapQuote,
+  type SaucerSwapTradeResult,
+} from "./saucerswap.js";
+import type {
+  BuyerAgentStep,
+  HcsSubmitResult,
+  MarketPair,
+  UniswapSwapResult,
+  VenuePreference,
+} from "./types.js";
+import {
+  executeUniswapSwapBaseSepolia,
+  fetchUniswapEthUsdcPrice,
+  getBaseSepoliaBalances,
+} from "./uniswap.js";
 import { payAndFetchSignal, type PaidSignalResult } from "./x402Client.js";
 
-export type VenuePreference = "AUTO" | "UNISWAP_BASE_SEPOLIA" | "SAUCERSWAP_HEDERA" | "BOTH";
-
-export interface BuyerAgentStep {
-  step: string;
-  detail: string;
-  timestampIso: string;
-  txUrl?: string;
-}
+export type { BuyerAgentStep, VenuePreference };
 
 export interface BuyerAgentRunInput {
   pair: MarketPair;
@@ -62,9 +71,6 @@ async function selectSellerWithGroq(params: {
   tradeAmount: number;
   policy: TradeGuardrailPolicy;
 }): Promise<GroqSelectionPlan> {
-  const groqCfg = getGroqConfig();
-  const groq = new Groq({ apiKey: groqCfg.apiKey });
-
   const sellerBriefs = params.profiles.map((p) => {
     const check = evaluateSellerEligibility(p, params.policy);
     return {
@@ -106,66 +112,43 @@ async function selectSellerWithGroq(params: {
     },
   ];
 
-  let lastModelError: unknown;
-  for (const model of groqCfg.modelCandidates) {
-    try {
-      const completion = await groq.chat.completions.create({
-        model,
-        temperature: 0,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are the Receipts autonomous DeFi portfolio agent. Never trust claimedWinRate. Reject any PRUNED seller, anyone with cheatCount > 0, and anyone below minVerifiedWinRate. Call commit_seller_selection with your choice.",
-          },
-          {
-            role: "user",
-            content: JSON.stringify({
-              goal: `Buy a trusted ${params.pair} signal and evaluate trading ${params.tradeAmount}`,
-              minVerifiedWinRate: params.policy.minVerifiedWinRate,
-              resolvedEnsProfiles: sellerBriefs,
-            }),
-          },
-        ],
-        tools,
-        tool_choice: { type: "function", function: { name: "commit_seller_selection" } },
-      });
+  const { completion, modelUsed } = await invokeGroqWithFallback({
+    messages: [
+      {
+        role: "system",
+        content:
+          "You are the Receipts autonomous DeFi portfolio agent. Never trust claimedWinRate. Reject any PRUNED seller, anyone with cheatCount > 0, and anyone below minVerifiedWinRate. Call commit_seller_selection with your choice.",
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          goal: `Buy a trusted ${params.pair} signal and evaluate trading ${params.tradeAmount}`,
+          minVerifiedWinRate: params.policy.minVerifiedWinRate,
+          resolvedEnsProfiles: sellerBriefs,
+        }),
+      },
+    ],
+    tools,
+    toolChoice: { type: "function", function: { name: "commit_seller_selection" } },
+  });
 
-      const toolCall = completion.choices[0]?.message?.tool_calls?.[0];
-      if (toolCall && toolCall.type === "function" && toolCall.function.arguments) {
-        const parsed = JSON.parse(toolCall.function.arguments) as Partial<GroqSelectionPlan>;
-        return {
-          selectedEnsName: parsed.selectedEnsName ?? null,
-          reasoning:
-            parsed.reasoning ||
-            "Evaluated live ENSv2 Sepolia profiles and selected highest verified win rate.",
-          modelUsed: model,
-        };
-      }
-
-      return {
-        selectedEnsName: null,
-        reasoning: completion.choices[0]?.message?.content || "No eligible seller selected.",
-        modelUsed: model,
-      };
-    } catch (err) {
-      lastModelError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isModelUnavailable =
-        msg.includes("model_not_found") ||
-        msg.includes("does not exist") ||
-        msg.includes("decommissioned") ||
-        msg.includes("tool") ||
-        (typeof err === "object" && err !== null && "status" in err && (err as { status?: number }).status === 404);
-      if (!isModelUnavailable) {
-        throw err;
-      }
-    }
+  const toolCall = completion.choices[0]?.message?.tool_calls?.[0];
+  if (toolCall && toolCall.type === "function" && toolCall.function.arguments) {
+    const parsed = JSON.parse(toolCall.function.arguments) as Partial<GroqSelectionPlan>;
+    return {
+      selectedEnsName: parsed.selectedEnsName ?? null,
+      reasoning:
+        parsed.reasoning ||
+        "Evaluated live ENSv2 Sepolia profiles and selected highest verified win rate.",
+      modelUsed,
+    };
   }
 
-  throw lastModelError instanceof Error
-    ? lastModelError
-    : new Error("No configured Groq model succeeded.");
+  return {
+    selectedEnsName: null,
+    reasoning: completion.choices[0]?.message?.content || "No eligible seller selected.",
+    modelUsed,
+  };
 }
 
 function buildPayableEndpoint(rawEndpoint: string, pair: MarketPair, overrideBase?: string): string {
@@ -218,7 +201,7 @@ export async function runBuyerAgent(
   }
 
   // 2. Groq Reasoning & Selection
-  emit("GROQ_EVALUATION", `Groq (${getGroqConfig().modelCandidates[0]}) analyzing live ENS verified win rates and cheat records...`);
+  emit("GROQ_EVALUATION", "Groq reasoning engine analyzing live ENSv2 verified win rates and cheat records...");
   const groqPlan = await selectSellerWithGroq({
     profiles,
     pair: input.pair,
@@ -289,13 +272,14 @@ export async function runBuyerAgent(
     `Paying ${selectedSeller.priceHbar ?? 0.05} HBAR via x402 (${selectedSeller.paymentPreference ?? "hedera:testnet"}) to unlock ${input.pair} signal...`
   );
   const paidSignal = await payAndFetchSignal(targetEndpoint);
+  const signalDirection = paidSignal.payload.signal.direction;
   emit(
     "SIGNAL_UNLOCKED",
-    `Unlocked ${paidSignal.payload.signal.pair}: ${paidSignal.payload.signal.direction} (${paidSignal.payload.signal.rationale})`,
+    `Unlocked ${paidSignal.payload.signal.pair}: ${signalDirection} (${paidSignal.payload.signal.rationale})`,
     paidSignal.settlement?.hashScanTxUrl ?? undefined
   );
 
-  // 4. Determine Smart Asset Routing & Estimate Live Slippage
+  // 4. Determine Smart Asset Routing, Inspect Held Balances & Estimate Live Slippage
   const pref = input.venuePreference ?? "AUTO";
   const routedVenues: Array<"UNISWAP_BASE_SEPOLIA" | "SAUCERSWAP_HEDERA"> =
     pref === "BOTH"
@@ -307,6 +291,31 @@ export async function runBuyerAgent(
           : input.pair === "ETH/USDC"
             ? ["UNISWAP_BASE_SEPOLIA"]
             : ["SAUCERSWAP_HEDERA"];
+
+  const balanceNotes: string[] = [];
+  if (routedVenues.includes("UNISWAP_BASE_SEPOLIA")) {
+    const baseBal = await getBaseSepoliaBalances();
+    const tradePlan =
+      signalDirection === "UP"
+        ? `Signal UP -> buy WETH using held USDC`
+        : `Signal DOWN -> buy USDC using held ${baseBal.wethWei > 0n ? "WETH" : "ETH"}`;
+    balanceNotes.push(
+      `Base Sepolia holds ${baseBal.usdcFormatted} USDC, ${baseBal.ethFormatted} ETH, ${baseBal.wethFormatted} WETH (${tradePlan})`
+    );
+  }
+  if (routedVenues.includes("SAUCERSWAP_HEDERA")) {
+    const hBal = await getHederaBalances();
+    const hPlan =
+      signalDirection === "UP" && hBal.sauceRaw > 0n
+        ? `Signal UP -> rotate held SAUCE -> HBAR (or HBAR -> SAUCE if small)`
+        : `Buy SAUCE using held HBAR`;
+    balanceNotes.push(
+      `Hedera Testnet holds ${hBal.hbarFormatted} HBAR & ${hBal.sauceFormatted} SAUCE (${hPlan})`
+    );
+  }
+  if (balanceNotes.length > 0) {
+    emit("WALLET_BALANCES", balanceNotes.join(" | "));
+  }
 
   let estimatedSlippagePct = 0.25;
   if (routedVenues.includes("SAUCERSWAP_HEDERA")) {
@@ -384,15 +393,16 @@ export async function runBuyerAgent(
     const hbarAmount = input.pair === "HBAR/SAUCE" ? input.tradeAmount : 1;
     emit(
       "SAUCERSWAP_EXEC",
-      `Routing ${hbarAmount} HBAR -> SAUCE on SaucerSwap Testnet (0.0.19264)...`
+      `Executing ${signalDirection} signal swap (${hbarAmount} HBAR scale) on SaucerSwap Testnet (0.0.19264)...`
     );
     saucerSwap = await executeSaucerSwapTrade({
       amountHbar: hbarAmount,
+      signalDirection,
       maxSlippagePct: policy.maxSlippagePct,
     });
     emit(
       "SAUCERSWAP_CONFIRMED",
-      `Swapped ${hbarAmount} HBAR -> ~${saucerSwap.expectedSauceFormatted} SAUCE on Hedera Testnet`,
+      `Swapped ${saucerSwap.amountInFormatted} ${saucerSwap.tokenInSymbol} -> ~${saucerSwap.expectedOutFormatted} ${saucerSwap.tokenOutSymbol} on SaucerSwap Testnet`,
       saucerSwap.hashScanTxUrl
     );
   }
@@ -401,18 +411,16 @@ export async function runBuyerAgent(
     const usdcAmount = input.pair === "ETH/USDC" ? String(input.tradeAmount) : "1";
     emit(
       "UNISWAP_EXEC",
-      `Routing ETH/USDC (${usdcAmount} USD size) via Uniswap Trading API...`
+      `Executing ${signalDirection} signal swap (~${usdcAmount} USD size) on Base Sepolia Uniswap...`
     );
     uniswapSwap = await executeUniswapSwapBaseSepolia({
-      direction: "USDC_TO_WETH",
+      signalDirection,
       amountHuman: usdcAmount,
       slippageTolerance: policy.maxSlippagePct,
     });
-    const chainLabel =
-      uniswapSwap.chainId === 11155111 ? "Ethereum Sepolia" : "Base Sepolia";
     emit(
       "UNISWAP_CONFIRMED",
-      `Executed real Uniswap swap on ${chainLabel} (Block ${uniswapSwap.blockNumber})`,
+      `Swapped ${uniswapSwap.amountInFormatted ?? usdcAmount} ${uniswapSwap.tokenInSymbol ?? "USDC"} -> ~${uniswapSwap.expectedOutFormatted ?? ""} ${uniswapSwap.tokenOutSymbol ?? "WETH"} on Base Sepolia (Block ${uniswapSwap.blockNumber})`,
       uniswapSwap.baseScanTxUrl
     );
   }
@@ -427,9 +435,9 @@ export async function runBuyerAgent(
     guardrails: guardrailDecision.checks,
     routedVenue: primaryVenue,
     ...(saucerSwap?.transactionId
-      ? { swapTxHash: saucerSwap.transactionId }
+      ? { swapTxHash: saucerSwap.transactionId, swapTxUrl: saucerSwap.hashScanTxUrl }
       : uniswapSwap?.txHash
-        ? { swapTxHash: uniswapSwap.txHash }
+        ? { swapTxHash: uniswapSwap.txHash, swapTxUrl: uniswapSwap.baseScanTxUrl }
         : {}),
     summary: groqPlan.reasoning,
     timestampMs: Date.now(),
