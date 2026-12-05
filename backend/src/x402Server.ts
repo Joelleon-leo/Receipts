@@ -9,6 +9,10 @@ import { paymentMiddleware } from "@x402/express";
 import { HBAR_ASSET_ID, HEDERA_TESTNET_CAIP2 } from "@x402/hedera";
 import { ExactHederaScheme } from "@x402/hedera/exact/server";
 import {
+  executeAgentChatCommand,
+  type AgentChatContext,
+} from "./agentOrchestrator.js";
+import {
   runBuyerAgent,
   type BuyerAgentRunInput,
   type VenuePreference,
@@ -28,44 +32,20 @@ import {
 } from "./hcs.js";
 import {
   commitSellerPrediction,
+  fetchLiveMarketFeed,
   getSellerConfigs,
   readStoredSecrets,
   revealSellerPrediction,
   simulateFakeAlphaBackdatedCommit,
   type StoredSignalSecret,
 } from "./sellers.js";
-import type { HcsAgentDecisionPayload, MarketPair, SellerId } from "./types.js";
-import { fetchUniswapEthUsdcPrice } from "./uniswap.js";
-
-/**
- * Fetches live spot price observations (no dummy constants) so an on-demand
- * signal commit uses real current market ticks.
- */
-async function fetchLiveSpotTicks(pair: MarketPair): Promise<number[]> {
-  if (pair === "ETH/USDC") {
-    const q1 = await fetchUniswapEthUsdcPrice();
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    const q2 = await fetchUniswapEthUsdcPrice();
-    return [q1.ethPriceUsd, q2.ethPriceUsd];
-  }
-
-  const url = "https://api.coinbase.com/v2/prices/HBAR-USD/spot";
-  const res1 = await fetch(url, { headers: { accept: "application/json" } });
-  if (!res1.ok) {
-    throw new Error(`Failed to fetch HBAR-USD spot price: HTTP ${res1.status}`);
-  }
-  const b1 = (await res1.json()) as { data?: { amount?: string } };
-  const p1 = Number(b1.data?.amount);
-  if (!Number.isFinite(p1) || p1 <= 0) {
-    throw new Error("Invalid spot price from Coinbase for HBAR-USD");
-  }
-
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  const res2 = await fetch(url, { headers: { accept: "application/json" } });
-  const b2 = (await res2.json()) as { data?: { amount?: string } };
-  const p2 = Number(b2.data?.amount) || p1;
-  return [p1, p2];
-}
+import { getAllAgentTasks, upsertStoredTask } from "./taskStore.js";
+import type {
+  AgentTaskOperation,
+  HcsAgentDecisionPayload,
+  MarketPair,
+  SellerId,
+} from "./types.js";
 
 async function getOrCommitActiveSignal(
   sellerId: SellerId,
@@ -87,17 +67,19 @@ async function getOrCommitActiveSignal(
   }
 
   const topicId = await ensureHcsTopicId();
-  const liveTicks = await fetchLiveSpotTicks(pair);
-  const windowStartMs = now + 20_000;
+  const feed = await fetchLiveMarketFeed(pair, { quick: true });
+  const commitNow = Date.now();
+  const windowStartMs = commitNow + 60_000;
   const windowEndMs = windowStartMs + 5 * 60_000;
-  const windowId = `${pair.replace("/", "-")}-${now}`;
+  const windowId = `X402-SIG-${pair.replace("/", "-")}-${commitNow}`;
 
   return commitSellerPrediction({
     topicId,
     sellerId,
     windowId,
     pair,
-    recentPrices: liveTicks,
+    recentPrices: feed.recentPrices,
+    marketContext: feed.marketContext,
     windowStartMs,
     windowEndMs,
   });
@@ -114,12 +96,28 @@ export async function createX402App(): Promise<Express> {
 
   const facilitatorClient = new HTTPFacilitatorClient({
     url: x402Cfg.facilitatorUrl,
+    timeoutMs: 30_000,
   });
 
   const resourceServer = new x402ResourceServer(facilitatorClient).register(
     HEDERA_TESTNET_CAIP2,
     new ExactHederaScheme()
   );
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await resourceServer.initialize();
+      break;
+    } catch (err) {
+      if (attempt === 1) {
+        console.warn(
+          "[x402] Facilitator warm-up timed out on startup (will lazy-sync on paid route hit):",
+          err instanceof Error ? err.message : err
+        );
+      } else {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
+  }
 
   const buildRouteConfig = (sellerId: SellerId): RouteConfig => ({
     accepts: {
@@ -145,7 +143,7 @@ export async function createX402App(): Promise<Express> {
   app.use(paymentMiddleware(routes, resourceServer));
 
   // Public health check (free)
-  app.get("/api/health", async (_req: Request, res: Response) => {
+  app.get(["/health", "/api/health"], async (_req: Request, res: Response) => {
     const topicId = await ensureHcsTopicId();
     res.json({
       ok: true,
@@ -194,13 +192,16 @@ export async function createX402App(): Promise<Express> {
   app.get("/api/marketplace", async (_req: Request, res: Response) => {
     try {
       const topicId = await ensureHcsTopicId();
-      const [ensProfiles, gradedSummaries, mirrorMessages] = await Promise.all([
+      const [ensProfiles, mirrorMessages] = await Promise.all([
         resolveAllSellersFromEns(),
-        gradeAllFromMirrorNode(topicId),
-        fetchMirrorTopicMessages(topicId, { limit: 100, order: "desc" }),
+        fetchMirrorTopicMessages(topicId, { limit: 100, order: "asc" }),
       ]);
+      const gradedSummaries = await gradeAllFromMirrorNode(topicId, {
+        messages: mirrorMessages,
+      });
 
-      const decisionLogs = mirrorMessages
+      const decisionLogs = [...mirrorMessages]
+        .reverse()
         .filter((m) => m.parsed?.type === "AGENT_DECISION")
         .map((m) => ({
           sequenceNumber: m.sequenceNumber,
@@ -228,6 +229,7 @@ export async function createX402App(): Promise<Express> {
         decisionLogs,
       });
     } catch (err) {
+      console.error("[/api/marketplace] Error:", err);
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "Failed to load marketplace",
@@ -279,7 +281,7 @@ export async function createX402App(): Promise<Express> {
   app.post("/api/round/run", async (_req: Request, res: Response) => {
     try {
       const topicId = await ensureHcsTopicId();
-      const liveTicks = await fetchLiveSpotTicks("ETH/USDC");
+      const feed = await fetchLiveMarketFeed("ETH/USDC");
       const now = Date.now();
       const windowId = `LIVE-RND-${now}`;
       const windowStartMs = now + 22_000;
@@ -297,7 +299,8 @@ export async function createX402App(): Promise<Express> {
         sellerId: "momentum",
         windowId,
         pair: "ETH/USDC",
-        recentPrices: liveTicks,
+        recentPrices: feed.recentPrices,
+        marketContext: feed.marketContext,
         windowStartMs,
         windowEndMs,
       });
@@ -306,7 +309,8 @@ export async function createX402App(): Promise<Express> {
         sellerId: "random",
         windowId,
         pair: "ETH/USDC",
-        recentPrices: liveTicks,
+        recentPrices: feed.recentPrices,
+        marketContext: feed.marketContext,
         windowStartMs,
         windowEndMs,
       });
@@ -388,12 +392,119 @@ export async function createX402App(): Promise<Express> {
       };
 
       const result = await runBuyerAgent(input);
+      upsertStoredTask({
+        taskId: `TASK-${Date.now()}-buy`,
+        operation: "BUYER_TRADE",
+        prompt: `Run Buyer Agent (${pair}, amount ${tradeAmount}, venue ${input.venuePreference})`,
+        createdAtIso: result.steps[0]?.timestampIso ?? new Date().toISOString(),
+        updatedAtIso: new Date().toISOString(),
+        status: result.status,
+        summary: result.guardrailReason,
+        groqReasoning: result.groqReasoning,
+        pair,
+        tradeAmount,
+        venuePreference: input.venuePreference ?? "AUTO",
+        selectedSeller: result.selectedSeller?.ensName ?? null,
+        rejectedSellers: result.rejectedSellers,
+        x402TxUrl: result.paidSignal?.settlement?.hashScanTxUrl ?? null,
+        saucerSwapTxUrl: result.saucerSwap?.hashScanTxUrl ?? null,
+        uniswapTxUrl: result.uniswapSwap?.baseScanTxUrl ?? null,
+        decisionAuditTxUrl: result.decisionAuditTx?.hashScanTxUrl ?? null,
+        ensExplorerUrl: result.selectedSeller?.ensAppUrl ?? null,
+        guardrailReason: result.guardrailReason,
+        steps: result.steps,
+      });
       res.json({ ok: true, result });
     } catch (err) {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : "Buyer agent execution failed",
       });
+    }
+  });
+
+  // Full task execution history (local persistent tasks merged with Mirror Node AGENT_DECISION records)
+  app.get("/api/tasks", async (_req: Request, res: Response) => {
+    try {
+      const tasks = await getAllAgentTasks();
+      res.json({ ok: true, tasks });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to load agent tasks",
+      });
+    }
+  });
+
+  const resolveSelfBaseUrl = (req: Request): string =>
+    process.env.PUBLIC_BACKEND_URL?.trim() &&
+    !process.env.PUBLIC_BACKEND_URL.includes("localhost")
+      ? process.env.PUBLIC_BACKEND_URL.trim()
+      : `${req.protocol}://${req.get("host")}`;
+
+  // Conversational agent command endpoint (JSON)
+  app.post("/api/agent/chat", async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as Partial<{
+        message: string;
+        actionHint: AgentTaskOperation;
+        context: AgentChatContext;
+      }>;
+      const message = String(body.message ?? "").trim() || "Audit ENSv2 marketplace";
+      const outcome = await executeAgentChatCommand({
+        message,
+        ...(body.actionHint ? { actionHint: body.actionHint } : {}),
+        ...(body.context ? { context: body.context } : {}),
+        selfBaseUrl: resolveSelfBaseUrl(req),
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Agent chat execution failed",
+      });
+    }
+  });
+
+  // Live Server-Sent Events (SSE) endpoint streaming real onchain execution steps to chat UI
+  app.post("/api/agent/chat/stream", async (req: Request, res: Response) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const writeEvent = (event: string, data: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    try {
+      const body = (req.body ?? {}) as Partial<{
+        message: string;
+        actionHint: AgentTaskOperation;
+        context: AgentChatContext;
+      }>;
+      const message = String(body.message ?? "").trim() || "Audit ENSv2 marketplace";
+      const outcome = await executeAgentChatCommand(
+        {
+          message,
+          ...(body.actionHint ? { actionHint: body.actionHint } : {}),
+          ...(body.context ? { context: body.context } : {}),
+          selfBaseUrl: resolveSelfBaseUrl(req),
+        },
+        (step) => writeEvent("step", step)
+      );
+      writeEvent("result", { ok: true, ...outcome });
+    } catch (err) {
+      writeEvent("error", {
+        ok: false,
+        error: err instanceof Error ? err.message : "Agent chat stream failed",
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 

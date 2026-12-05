@@ -89,14 +89,55 @@ export function createHederaX402Fetch(): typeof globalThis.fetch {
  */
 export async function payAndFetchSignal(signalUrl: string): Promise<PaidSignalResult> {
   const paidFetch = createHederaX402Fetch();
-  const response = await paidFetch(signalUrl, {
-    method: "GET",
-    headers: { accept: "application/json" },
-  });
+  let response: Response | undefined;
+  let lastDecodedErr = "";
 
-  if (!response.ok) {
-    const errBody = await response.text();
-    throw new Error(`x402 paid request failed with HTTP ${response.status}: ${errBody}`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    response = await paidFetch(signalUrl, {
+      method: "GET",
+      headers: { accept: "application/json" },
+    });
+
+    if (response.ok) break;
+
+    const rawPayHeader =
+      response.headers.get("PAYMENT-RESPONSE") ??
+      response.headers.get("X-PAYMENT-RESPONSE");
+    if (rawPayHeader) {
+      try {
+        const decoded = decodePaymentResponseHeader(rawPayHeader) as unknown as {
+          success?: boolean;
+          transaction?: string;
+          errorReason?: string;
+          errorMessage?: string;
+        };
+        lastDecodedErr = decoded.errorMessage || decoded.errorReason || "";
+        const canRetryTransient =
+          response.status === 402 &&
+          !decoded.success &&
+          !decoded.transaction &&
+          (lastDecodedErr.includes("fetch failed") || lastDecodedErr.includes("timeout"));
+        if (canRetryTransient && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+      } catch {
+        // Ignore malformed header
+      }
+    }
+
+    if (response.status >= 500 && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 1000));
+      continue;
+    }
+    break;
+  }
+
+  if (!response || !response.ok) {
+    const errBody = response ? await response.text() : "No HTTP response";
+    throw new Error(
+      `x402 paid request failed with HTTP ${response?.status ?? 500}${lastDecodedErr ? ` (${lastDecodedErr})` : ""}: ${errBody}`
+    );
   }
 
   const paymentHeader =
