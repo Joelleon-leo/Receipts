@@ -67,11 +67,15 @@ async function getSepoliaClients() {
   const rpcUrl = await getWorkingSepoliaRpcUrl();
   const evmCfg = getEvmConfig();
   const account = privateKeyToAccount(evmCfg.privateKey);
-  const publicClient = createPublicClient({ chain: sepolia, transport: http(rpcUrl) });
+  const publicClient = createPublicClient({
+    chain: sepolia,
+    batch: { multicall: true },
+    transport: http(rpcUrl, { retryCount: 3, timeout: 15_000 }),
+  });
   const walletClient = createWalletClient({
     account,
     chain: sepolia,
-    transport: http(rpcUrl),
+    transport: http(rpcUrl, { retryCount: 3, timeout: 15_000 }),
   });
   return { rpcUrl, account, publicClient, walletClient };
 }
