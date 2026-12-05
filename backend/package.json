@@ -7,6 +7,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
+    "start": "node dist/x402Server.js",
     "dev": "tsx src/x402Server.ts",
     "test:hcs": "tsx src/test-hcs.ts",
     "test:x402": "tsx src/test-x402.ts",

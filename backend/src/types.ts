@@ -59,6 +59,7 @@ export interface HcsAgentDecisionPayload {
   };
   routedVenue: "UNISWAP_BASE_SEPOLIA" | "SAUCERSWAP_HEDERA" | "NONE";
   swapTxHash?: string;
+  swapTxUrl?: string;
   summary: string;
   timestampMs: number;
 }
@@ -126,8 +127,12 @@ export interface UniswapSwapResult {
   chainId: number;
   tokenIn: string;
   tokenOut: string;
+  tokenInSymbol?: string;
+  tokenOutSymbol?: string;
   amountInRaw: string;
+  amountInFormatted?: string;
   expectedOutRaw: string;
+  expectedOutFormatted?: string;
   routing: string;
 }
 
@@ -184,4 +189,62 @@ export interface SellerScoreSummary {
   hcsTopicId: string;
   hashScanTopicUrl: string;
   history: GradedWindowRecord[];
+}
+
+export type VenuePreference = "AUTO" | "UNISWAP_BASE_SEPOLIA" | "SAUCERSWAP_HEDERA" | "BOTH";
+
+export interface BuyerAgentStep {
+  step: string;
+  detail: string;
+  timestampIso: string;
+  txUrl?: string;
+}
+
+export type AgentTaskOperation =
+  | "BUYER_TRADE"
+  | "AUDIT_MARKETPLACE"
+  | "SIMULATE_CHEATER"
+  | "RUN_GRADED_ROUND"
+  | "AGENT_QA";
+
+export type AgentTaskStatus =
+  | "RUNNING"
+  | "NEEDS_HUMAN_APPROVAL"
+  | "EXECUTED"
+  | "ABORTED_NO_TRUSTED_SELLER"
+  | "REJECTED_BY_GUARDRAIL"
+  | "COMPLETED"
+  | "FAILED";
+
+export interface AgentTaskRecord {
+  taskId: string;
+  operation: AgentTaskOperation;
+  prompt: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+  durationMs?: number;
+  status: AgentTaskStatus;
+  summary: string;
+  groqReasoning?: string;
+  pair?: MarketPair;
+  tradeAmount?: number;
+  venuePreference?: VenuePreference;
+  selectedSeller?: string | null;
+  rejectedSellers?: Array<{ ensName: string; reason: string }>;
+  x402TxUrl?: string | null;
+  saucerSwapTxUrl?: string | null;
+  uniswapTxUrl?: string | null;
+  decisionAuditTxUrl?: string | null;
+  ensExplorerUrl?: string | null;
+  hcsCommitTxUrl?: string | null;
+  guardrailReason?: string;
+  humanApprovalParams?: {
+    pair: MarketPair;
+    tradeAmount: number;
+    venuePreference: VenuePreference;
+    minVerifiedWinRate: number;
+    humanApprovalThreshold: number;
+    maxTradeCap: number;
+  };
+  steps: BuyerAgentStep[];
 }

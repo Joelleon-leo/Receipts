@@ -1,6 +1,12 @@
+import dns from "node:dns";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+
+// Prefer IPv4 DNS and disable Happy Eyeballs multi-family connect stalls on NAT64/IPv6
+dns.setDefaultResultOrder("ipv4first");
+net.setDefaultAutoSelectFamily(false);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootEnvPath = path.resolve(__dirname, "../../.env");
@@ -59,7 +65,7 @@ export function getUniswapConfig() {
     apiKey: requireEnv("UNISWAP_API_KEY"),
     apiBaseUrl: "https://trade-api.gateway.uniswap.org/v1",
     baseSepoliaRpcUrl:
-      process.env.BASE_SEPOLIA_RPC_URL?.trim() || "https://sepolia.base.org",
+      process.env.BASE_SEPOLIA_RPC_URL?.trim() || "https://base-sepolia-rpc.publicnode.com",
   };
 }
 
@@ -72,8 +78,8 @@ export function getEvmConfig() {
       process.env.ETH_SEPOLIA_RPC_URL?.trim() || "https://ethereum-sepolia-rpc.publicnode.com",
     ethSepoliaFallbackRpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
     baseSepoliaRpcUrl:
-      process.env.BASE_SEPOLIA_RPC_URL?.trim() || "https://sepolia.base.org",
-    baseSepoliaFallbackRpcUrl: "https://sepolia.base.org",
+      process.env.BASE_SEPOLIA_RPC_URL?.trim() || "https://base-sepolia-rpc.publicnode.com",
+    baseSepoliaFallbackRpcUrl: "https://base-sepolia-rpc.publicnode.com",
   };
 }
 
@@ -87,6 +93,7 @@ async function pickHealthyRpc(primary: string, fallback: string): Promise<string
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+      signal: AbortSignal.timeout(4000),
     });
     if (res.ok) return primary;
   } catch {
@@ -135,4 +142,28 @@ export function getEnsParentDomain(): string {
 
 export function getDataDir(): string {
   return path.resolve(__dirname, "../data");
+}
+
+export async function fetchWithRetry(
+  url: string,
+  init: RequestInit = {},
+  attempts = 4
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.status >= 500 && i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
