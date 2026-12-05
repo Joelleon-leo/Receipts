@@ -1,20 +1,28 @@
-import { createPublicClient, createWalletClient, http, parseUnits } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
-import { baseSepolia, sepolia } from "viem/chains";
 import {
+  createPublicClient,
+  createWalletClient,
+  formatUnits,
+  http,
+  parseAbi,
+  parseUnits,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { baseSepolia } from "viem/chains";
+import {
+  fetchWithRetry,
   getEvmConfig,
   getUniswapConfig,
   getWorkingBaseSepoliaRpcUrl,
-  getWorkingSepoliaRpcUrl,
 } from "./config.js";
-import type { UniswapQuoteResult, UniswapSwapResult } from "./types.js";
+import type { Direction, UniswapQuoteResult, UniswapSwapResult } from "./types.js";
 
 const NATIVE_ZERO = "0x0000000000000000000000000000000000000000" as `0x${string}`;
 
-// Canonical token addresses used by Uniswap Trading API
+// Canonical token addresses used by Uniswap Trading API & Base Sepolia V3
 export const UNISWAP_TOKENS = {
   baseSepolia: {
     chainId: 84532,
+    NATIVE_ETH: NATIVE_ZERO,
     WETH: "0x4200000000000000000000000000000000000006" as `0x${string}`,
     USDC: "0x036CbD53842c5426634e7929541eC2318f3dCF7e" as `0x${string}`,
   },
@@ -30,6 +38,38 @@ export const UNISWAP_TOKENS = {
     USDC: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as `0x${string}`,
   },
 } as const;
+
+// Official Uniswap V3 deployment on Base Sepolia (84532)
+export const BASE_SEPOLIA_UNISWAP_V3 = {
+  factory: "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24" as `0x${string}`,
+  quoterV2: "0xC5290058841028F1614F3A6F0F5816cAd0df5E27" as `0x${string}`,
+  swapRouter02: "0x94cC0AaC535CCDB3C01d6787D6413C739ae12bc4" as `0x${string}`,
+  usdcWethPoolFee: 3000,
+} as const;
+
+const ERC20_ABI = parseAbi([
+  "function balanceOf(address account) view returns (uint256)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+  "function approve(address spender, uint256 amount) returns (bool)",
+]);
+
+const QUOTER_V2_ABI = parseAbi([
+  "function quoteExactInputSingle((address tokenIn, address tokenOut, uint256 amountIn, uint24 fee, uint160 sqrtPriceLimitX96)) returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate)",
+]);
+
+const SWAP_ROUTER_02_ABI = parseAbi([
+  "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96)) payable returns (uint256 amountOut)",
+]);
+
+export interface BaseSepoliaBalances {
+  address: `0x${string}`;
+  ethWei: bigint;
+  usdcRaw: bigint;
+  wethWei: bigint;
+  ethFormatted: string;
+  usdcFormatted: string;
+  wethFormatted: string;
+}
 
 interface RawUniswapQuoteApiResponse {
   routing?: string;
@@ -63,24 +103,52 @@ function getSwapperAddress(): `0x${string}` {
   return "0x928680000000000000000000000000000000218f";
 }
 
-async function fetchWithRetry(url: string, init: RequestInit, attempts = 3): Promise<Response> {
-  let lastErr: unknown;
-  for (let i = 0; i < attempts; i++) {
-    try {
-      const res = await fetch(url, init);
-      if (res.status >= 500 && i < attempts - 1) {
-        await new Promise((r) => setTimeout(r, 500 * (i + 1)));
-        continue;
-      }
-      return res;
-    } catch (err) {
-      lastErr = err;
-      if (i < attempts - 1) {
-        await new Promise((r) => setTimeout(r, 500 * (i + 1)));
-      }
-    }
-  }
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+async function getBaseSepoliaClients() {
+  const evmCfg = getEvmConfig();
+  const rpcUrl = await getWorkingBaseSepoliaRpcUrl();
+  const account = privateKeyToAccount(evmCfg.privateKey);
+  const publicClient = createPublicClient({
+    chain: baseSepolia,
+    transport: http(rpcUrl, { retryCount: 2, timeout: 15_000 }),
+  });
+  const walletClient = createWalletClient({
+    account,
+    chain: baseSepolia,
+    transport: http(rpcUrl, { retryCount: 2, timeout: 15_000 }),
+  });
+  return { rpcUrl, account, publicClient, walletClient };
+}
+
+/**
+ * Reads live wallet balances on Base Sepolia (`84532`): ETH, USDC, and WETH.
+ */
+export async function getBaseSepoliaBalances(): Promise<BaseSepoliaBalances> {
+  const { account, publicClient } = await getBaseSepoliaClients();
+  const [ethWei, usdcRaw, wethWei] = await Promise.all([
+    publicClient.getBalance({ address: account.address }),
+    publicClient.readContract({
+      address: UNISWAP_TOKENS.baseSepolia.USDC,
+      abi: ERC20_ABI,
+      functionName: "balanceOf",
+      args: [account.address],
+    }),
+    publicClient.readContract({
+      address: UNISWAP_TOKENS.baseSepolia.WETH,
+      abi: ERC20_ABI,
+      functionName: "balanceOf",
+      args: [account.address],
+    }),
+  ]);
+
+  return {
+    address: account.address,
+    ethWei,
+    usdcRaw,
+    wethWei,
+    ethFormatted: Number(formatUnits(ethWei, 18)).toFixed(5),
+    usdcFormatted: Number(formatUnits(usdcRaw, 6)).toFixed(2),
+    wethFormatted: Number(formatUnits(wethWei, 18)).toFixed(6),
+  };
 }
 
 async function requestUniswapQuote(params: {
@@ -91,22 +159,28 @@ async function requestUniswapQuote(params: {
   amountInWei: string;
   swapper: `0x${string}`;
   slippageTolerance: number;
+  timeoutMs?: number;
 }): Promise<UniswapQuoteResult> {
   const { apiBaseUrl } = getUniswapConfig();
-  const res = await fetchWithRetry(`${apiBaseUrl}/quote`, {
-    method: "POST",
-    headers: getUniswapHeaders(),
-    body: JSON.stringify({
-      type: "EXACT_INPUT",
-      amount: params.amountInWei,
-      tokenInChainId: params.chainId,
-      tokenOutChainId: params.chainId,
-      tokenIn: params.tokenIn,
-      tokenOut: params.tokenOut,
-      swapper: params.swapper,
-      slippageTolerance: params.slippageTolerance,
-    }),
-  });
+  const res = await fetchWithRetry(
+    `${apiBaseUrl}/quote`,
+    {
+      method: "POST",
+      headers: getUniswapHeaders(),
+      ...(params.timeoutMs ? { signal: AbortSignal.timeout(params.timeoutMs) } : {}),
+      body: JSON.stringify({
+        type: "EXACT_INPUT",
+        amount: params.amountInWei,
+        tokenInChainId: params.chainId,
+        tokenOutChainId: params.chainId,
+        tokenIn: params.tokenIn,
+        tokenOut: params.tokenOut,
+        swapper: params.swapper,
+        slippageTolerance: params.slippageTolerance,
+      }),
+    },
+    params.timeoutMs ? 1 : 4
+  );
 
   if (!res.ok) {
     const errText = await res.text();
@@ -117,7 +191,6 @@ async function requestUniswapQuote(params: {
   const amountOutRaw = data.quote?.output?.amount ?? data.quote?.amountOut ?? "0";
   const outNum = Number(amountOutRaw);
   const inEth = Number(params.amountInWei) / 1e18;
-  // When tokenIn is 1 WETH (or fraction) and tokenOut is 6-decimal USDC:
   const ethPriceUsd =
     params.tokenIn.toLowerCase() === UNISWAP_TOKENS.baseSepolia.WETH.toLowerCase() ||
     params.tokenIn.toLowerCase() === UNISWAP_TOKENS.mainnet.WETH.toLowerCase()
@@ -142,30 +215,10 @@ async function requestUniswapQuote(params: {
 
 /**
  * Queries real ETH/USDC market price via Uniswap Trading API (/quote).
- * Tries Base Sepolia (84532) first; if testnet pool liquidity is unavailable,
- * reads deep mainnet (1) Uniswap price cleanly as neutral grading oracle.
+ * Reads deep Ethereum Mainnet (1) pool directly as fast (~0.5s) neutral grading oracle.
  */
 export async function fetchUniswapEthUsdcPrice(): Promise<UniswapQuoteResult> {
   const swapper = getSwapperAddress();
-  const oneEthWei = parseUnits("0.01", 18).toString();
-
-  try {
-    const baseQuote = await requestUniswapQuote({
-      chainId: UNISWAP_TOKENS.baseSepolia.chainId,
-      source: "BASE_SEPOLIA",
-      tokenIn: UNISWAP_TOKENS.baseSepolia.WETH,
-      tokenOut: UNISWAP_TOKENS.baseSepolia.USDC,
-      amountInWei: oneEthWei,
-      swapper,
-      slippageTolerance: 0.5,
-    });
-    if (baseQuote.ethPriceUsd > 100) {
-      return baseQuote;
-    }
-  } catch {
-    // Fall through to Ethereum Mainnet read-only Uniswap quote when Base Sepolia lacks deep ETH/USDC pool
-  }
-
   return requestUniswapQuote({
     chainId: UNISWAP_TOKENS.mainnet.chainId,
     source: "ETHEREUM_MAINNET",
@@ -177,40 +230,62 @@ export async function fetchUniswapEthUsdcPrice(): Promise<UniswapQuoteResult> {
   });
 }
 
-async function executeSingleUniswapSwapOnChain(params: {
-  chain: typeof baseSepolia | typeof sepolia;
-  rpcUrl: string;
-  source: "BASE_SEPOLIA" | "ETHEREUM_SEPOLIA";
+function isTradingApiUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : "";
+  const lower = msg.toLowerCase();
+  return (
+    name === "TimeoutError" ||
+    name === "AbortError" ||
+    msg.includes("HTTP 404") ||
+    msg.includes("UpstreamTimeoutError") ||
+    msg.includes("No quotes") ||
+    lower.includes("timeout") ||
+    lower.includes("aborted") ||
+    lower.includes("fetch failed")
+  );
+}
+
+async function tryTradingApiSwapBaseSepolia(params: {
   tokenIn: `0x${string}`;
   tokenOut: `0x${string}`;
+  tokenInSymbol: string;
+  tokenOutSymbol: string;
   amountInRaw: string;
+  amountInFormatted: string;
+  outDecimals: number;
   slippage: number;
 }): Promise<UniswapSwapResult> {
   const { apiBaseUrl } = getUniswapConfig();
-  const evmCfg = getEvmConfig();
-  const account = privateKeyToAccount(evmCfg.privateKey);
-  const publicClient = createPublicClient({
-    chain: params.chain,
-    transport: http(params.rpcUrl),
-  });
-  const walletClient = createWalletClient({
-    account,
-    chain: params.chain,
-    transport: http(params.rpcUrl),
+  const { account, publicClient, walletClient } = await getBaseSepoliaClients();
+
+  const quoteResult = await requestUniswapQuote({
+    chainId: UNISWAP_TOKENS.baseSepolia.chainId,
+    source: "BASE_SEPOLIA",
+    tokenIn: params.tokenIn,
+    tokenOut: params.tokenOut,
+    amountInWei: params.amountInRaw,
+    swapper: account.address,
+    slippageTolerance: params.slippage,
+    timeoutMs: 3500,
   });
 
-  // 1. Check Permit2 allowance via Uniswap Trading API for ERC-20 inputs
   if (params.tokenIn.toLowerCase() !== NATIVE_ZERO.toLowerCase()) {
-    const approvalRes = await fetchWithRetry(`${apiBaseUrl}/check_approval`, {
-      method: "POST",
-      headers: getUniswapHeaders(),
-      body: JSON.stringify({
-        walletAddress: account.address,
-        token: params.tokenIn,
-        amount: params.amountInRaw,
-        chainId: params.chain.id,
-      }),
-    });
+    const approvalRes = await fetchWithRetry(
+      `${apiBaseUrl}/check_approval`,
+      {
+        method: "POST",
+        headers: getUniswapHeaders(),
+        signal: AbortSignal.timeout(3500),
+        body: JSON.stringify({
+          walletAddress: account.address,
+          token: params.tokenIn,
+          amount: params.amountInRaw,
+          chainId: UNISWAP_TOKENS.baseSepolia.chainId,
+        }),
+      },
+      1
+    );
     if (!approvalRes.ok) {
       throw new Error(`Uniswap /check_approval HTTP ${approvalRes.status}: ${await approvalRes.text()}`);
     }
@@ -227,24 +302,12 @@ async function executeSingleUniswapSwapOnChain(params: {
     }
   }
 
-  // 2. Get live swap quote via Uniswap Trading API
-  const quoteResult = await requestUniswapQuote({
-    chainId: params.chain.id,
-    source: params.source,
-    tokenIn: params.tokenIn,
-    tokenOut: params.tokenOut,
-    amountInWei: params.amountInRaw,
-    swapper: account.address,
-    slippageTolerance: params.slippage,
-  });
-
   if (quoteResult.priceImpactPct > params.slippage) {
     throw new Error(
       `Uniswap guardrail aborted swap: price impact ${quoteResult.priceImpactPct}% exceeds max slippage ${params.slippage}%`
     );
   }
 
-  // 3. Sign Permit2 typed data off-chain if required by Uniswap API
   let signature: `0x${string}` | undefined;
   if (quoteResult.permitData) {
     const { domain, types, values } = quoteResult.permitData;
@@ -260,7 +323,6 @@ async function executeSingleUniswapSwapOnChain(params: {
     });
   }
 
-  // 4. Request swap calldata from /v1/swap and broadcast via viem
   const swapRes = await fetchWithRetry(`${apiBaseUrl}/swap`, {
     method: "POST",
     headers: getUniswapHeaders(),
@@ -287,73 +349,251 @@ async function executeSingleUniswapSwapOnChain(params: {
   });
   const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
 
-  const explorerBase =
-    params.chain.id === UNISWAP_TOKENS.baseSepolia.chainId
-      ? "https://sepolia.basescan.org/tx/"
-      : "https://sepolia.etherscan.io/tx/";
-
   return {
     txHash,
-    baseScanTxUrl: `${explorerBase}${txHash}`,
-    network: params.source,
+    baseScanTxUrl: `https://sepolia.basescan.org/tx/${txHash}`,
+    network: "BASE_SEPOLIA",
     blockNumber: receipt.blockNumber.toString(),
-    chainId: params.chain.id,
+    chainId: UNISWAP_TOKENS.baseSepolia.chainId,
     tokenIn: params.tokenIn,
     tokenOut: params.tokenOut,
+    tokenInSymbol: params.tokenInSymbol,
+    tokenOutSymbol: params.tokenOutSymbol,
     amountInRaw: params.amountInRaw,
+    amountInFormatted: params.amountInFormatted,
     expectedOutRaw: quoteResult.amountOutRaw,
+    expectedOutFormatted: Number(
+      formatUnits(BigInt(quoteResult.amountOutRaw || "0"), params.outDecimals)
+    ).toFixed(6),
     routing: quoteResult.routing,
   };
 }
 
 /**
- * Executes a real testnet swap via Uniswap Trading API:
- * /check_approval -> /quote -> Permit2 signTypedData -> /swap -> broadcast via viem.
- * Tries Base Sepolia (84532) first; if Base Sepolia routing is unavailable/times out upstream,
- * cleanly executes on Ethereum Sepolia (11155111) native ETH -> USDC via Uniswap Universal Router.
+ * Direct onchain Uniswap V3 execution on Base Sepolia (`84532`) via QuoterV2 + SwapRouter02.
+ * Used when the hosted Trading API returns UpstreamTimeoutError on Base Sepolia.
+ */
+async function executeDirectBaseSepoliaV3Swap(params: {
+  poolTokenIn: `0x${string}`;
+  poolTokenOut: `0x${string}`;
+  sendNativeEth: boolean;
+  tokenInSymbol: string;
+  tokenOutSymbol: string;
+  amountInRaw: bigint;
+  amountInFormatted: string;
+  outDecimals: number;
+  slippagePct: number;
+}): Promise<UniswapSwapResult> {
+  const { account, publicClient, walletClient } = await getBaseSepoliaClients();
+
+  const quoteSim = await publicClient.simulateContract({
+    address: BASE_SEPOLIA_UNISWAP_V3.quoterV2,
+    abi: QUOTER_V2_ABI,
+    functionName: "quoteExactInputSingle",
+    args: [
+      {
+        tokenIn: params.poolTokenIn,
+        tokenOut: params.poolTokenOut,
+        amountIn: params.amountInRaw,
+        fee: BASE_SEPOLIA_UNISWAP_V3.usdcWethPoolFee,
+        sqrtPriceLimitX96: 0n,
+      },
+    ],
+  });
+
+  const expectedOut = quoteSim.result[0];
+  if (expectedOut <= 0n) {
+    throw new Error("Base Sepolia QuoterV2 returned zero output amount.");
+  }
+
+  // Also estimate price impact against a 1/10th reference size on the same pool
+  const refAmount = params.amountInRaw / 10n > 0n ? params.amountInRaw / 10n : params.amountInRaw;
+  if (refAmount < params.amountInRaw) {
+    const refSim = await publicClient.simulateContract({
+      address: BASE_SEPOLIA_UNISWAP_V3.quoterV2,
+      abi: QUOTER_V2_ABI,
+      functionName: "quoteExactInputSingle",
+      args: [
+        {
+          tokenIn: params.poolTokenIn,
+          tokenOut: params.poolTokenOut,
+          amountIn: refAmount,
+          fee: BASE_SEPOLIA_UNISWAP_V3.usdcWethPoolFee,
+          sqrtPriceLimitX96: 0n,
+        },
+      ],
+    });
+    const actualRate = Number(expectedOut) / Number(params.amountInRaw);
+    const spotRate = Number(refSim.result[0]) / Number(refAmount);
+    const impactPct =
+      spotRate > 0 ? Math.max(0, ((spotRate - actualRate) / spotRate) * 100) : 0;
+    if (impactPct > params.slippagePct) {
+      throw new Error(
+        `Base Sepolia pool impact ${impactPct.toFixed(2)}% exceeds max slippage ${params.slippagePct}%`
+      );
+    }
+  }
+
+  // Approve SwapRouter02 if spending ERC-20 (USDC or WETH)
+  if (!params.sendNativeEth) {
+    const allowance = await publicClient.readContract({
+      address: params.poolTokenIn,
+      abi: ERC20_ABI,
+      functionName: "allowance",
+      args: [account.address, BASE_SEPOLIA_UNISWAP_V3.swapRouter02],
+    });
+    if (allowance < params.amountInRaw) {
+      const approveHash = await walletClient.writeContract({
+        address: params.poolTokenIn,
+        abi: ERC20_ABI,
+        functionName: "approve",
+        args: [BASE_SEPOLIA_UNISWAP_V3.swapRouter02, params.amountInRaw * 10n],
+      });
+      await publicClient.waitForTransactionReceipt({ hash: approveHash });
+    }
+  }
+
+  const slippageBps = BigInt(Math.round(params.slippagePct * 100));
+  const amountOutMin = (expectedOut * (10_000n - slippageBps)) / 10_000n;
+
+  const txHash = await walletClient.writeContract({
+    address: BASE_SEPOLIA_UNISWAP_V3.swapRouter02,
+    abi: SWAP_ROUTER_02_ABI,
+    functionName: "exactInputSingle",
+    args: [
+      {
+        tokenIn: params.poolTokenIn,
+        tokenOut: params.poolTokenOut,
+        fee: BASE_SEPOLIA_UNISWAP_V3.usdcWethPoolFee,
+        recipient: account.address,
+        amountIn: params.amountInRaw,
+        amountOutMinimum: amountOutMin,
+        sqrtPriceLimitX96: 0n,
+      },
+    ],
+    value: params.sendNativeEth ? params.amountInRaw : 0n,
+  });
+
+  const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+  if (receipt.status !== "success") {
+    throw new Error(`Base Sepolia Uniswap v3 swap reverted: ${txHash}`);
+  }
+
+  return {
+    txHash,
+    baseScanTxUrl: `https://sepolia.basescan.org/tx/${txHash}`,
+    network: "BASE_SEPOLIA",
+    blockNumber: receipt.blockNumber.toString(),
+    chainId: UNISWAP_TOKENS.baseSepolia.chainId,
+    tokenIn: params.sendNativeEth ? NATIVE_ZERO : params.poolTokenIn,
+    tokenOut: params.poolTokenOut,
+    tokenInSymbol: params.tokenInSymbol,
+    tokenOutSymbol: params.tokenOutSymbol,
+    amountInRaw: params.amountInRaw.toString(),
+    amountInFormatted: params.amountInFormatted,
+    expectedOutRaw: expectedOut.toString(),
+    expectedOutFormatted: Number(formatUnits(expectedOut, params.outDecimals)).toFixed(6),
+    routing: "UNISWAP_V3_BASE_SEPOLIA",
+  };
+}
+
+/**
+ * Executes a real signal-directed, balance-aware Uniswap swap strictly on Base Sepolia (84532):
+ *   - Signal UP   (ETH grows higher): spends held USDC -> buys WETH.
+ *   - Signal DOWN (USDC outperforms): spends held WETH or native ETH -> buys USDC.
+ * Tries Uniswap Trading API on Base Sepolia first and seamlessly routes through
+ * official Base Sepolia Uniswap V3 SwapRouter02 if the Trading API times out upstream.
  */
 export async function executeUniswapSwapBaseSepolia(params: {
-  direction: "USDC_TO_WETH" | "WETH_TO_USDC";
+  direction?: "USDC_TO_WETH" | "WETH_TO_USDC" | "ETH_TO_USDC";
+  signalDirection?: Direction;
   amountHuman: string;
   slippageTolerance?: number;
 }): Promise<UniswapSwapResult> {
   const slippage = params.slippageTolerance ?? 1.0;
-  const isUsdcIn = params.direction === "USDC_TO_WETH";
+  const balances = await getBaseSepoliaBalances();
+  const usdRequested = Math.max(0.1, Number(params.amountHuman) || 1);
 
-  try {
-    const baseSepoliaRpcUrl = await getWorkingBaseSepoliaRpcUrl();
-    const tokenIn = isUsdcIn ? UNISWAP_TOKENS.baseSepolia.USDC : UNISWAP_TOKENS.baseSepolia.WETH;
-    const tokenOut = isUsdcIn ? UNISWAP_TOKENS.baseSepolia.WETH : UNISWAP_TOKENS.baseSepolia.USDC;
-    const amountInRaw = parseUnits(params.amountHuman, isUsdcIn ? 6 : 18).toString();
-    return await executeSingleUniswapSwapOnChain({
-      chain: baseSepolia,
-      rpcUrl: baseSepoliaRpcUrl,
-      source: "BASE_SEPOLIA",
-      tokenIn,
-      tokenOut,
-      amountInRaw,
-      slippage,
-    });
-  } catch (baseErr) {
-    // When Base Sepolia Uniswap router returns UpstreamTimeoutError/no liquidity, execute live on Sepolia (11155111)
-    const msg = baseErr instanceof Error ? baseErr.message : String(baseErr);
-    if (!msg.includes("HTTP 404") && !msg.includes("UpstreamTimeoutError") && !msg.includes("No quotes")) {
-      throw baseErr;
+  // Determine signal-driven direction: buy appreciating currency using held currency
+  const wantEthLong =
+    params.signalDirection === "UP" ||
+    (!params.signalDirection && params.direction !== "WETH_TO_USDC" && params.direction !== "ETH_TO_USDC");
+
+  if (wantEthLong) {
+    const amountInRaw = parseUnits(usdRequested.toString(), 6);
+    if (balances.usdcRaw < amountInRaw) {
+      throw new Error(
+        `Insufficient Base Sepolia USDC balance (${balances.usdcFormatted} USDC held, need ${usdRequested} USDC) to buy WETH on UP signal.`
+      );
     }
 
-    const sepoliaRpcUrl = await getWorkingSepoliaRpcUrl();
-    const usdDesired = Number(params.amountHuman) || 1;
-    const ethFraction = Math.min(0.002, Math.max(0.0002, usdDesired / 2000));
-    const amountInWei = parseUnits(ethFraction.toFixed(5), 18).toString();
-
-    return executeSingleUniswapSwapOnChain({
-      chain: sepolia,
-      rpcUrl: sepoliaRpcUrl,
-      source: "ETHEREUM_SEPOLIA",
-      tokenIn: UNISWAP_TOKENS.sepolia.NATIVE_ETH,
-      tokenOut: UNISWAP_TOKENS.sepolia.USDC,
-      amountInRaw: amountInWei,
-      slippage,
-    });
+    try {
+      return await tryTradingApiSwapBaseSepolia({
+        tokenIn: UNISWAP_TOKENS.baseSepolia.USDC,
+        tokenOut: UNISWAP_TOKENS.baseSepolia.WETH,
+        tokenInSymbol: "USDC",
+        tokenOutSymbol: "WETH",
+        amountInRaw: amountInRaw.toString(),
+        amountInFormatted: usdRequested.toFixed(2),
+        outDecimals: 18,
+        slippage,
+      });
+    } catch (apiErr) {
+      if (!isTradingApiUnavailableError(apiErr)) {
+        throw apiErr;
+      }
+      return executeDirectBaseSepoliaV3Swap({
+        poolTokenIn: UNISWAP_TOKENS.baseSepolia.USDC,
+        poolTokenOut: UNISWAP_TOKENS.baseSepolia.WETH,
+        sendNativeEth: false,
+        tokenInSymbol: "USDC",
+        tokenOutSymbol: "WETH",
+        amountInRaw,
+        amountInFormatted: usdRequested.toFixed(2),
+        outDecimals: 18,
+        slippagePct: slippage,
+      });
+    }
   }
+
+  // Signal DOWN -> buy stable USDC using held WETH (if enough) or held native ETH
+  const ethEquivalent = Math.min(0.01, Math.max(0.0002, usdRequested / 3000));
+  const amountEthWei = parseUnits(ethEquivalent.toFixed(5), 18);
+  const useWeth = balances.wethWei >= amountEthWei;
+  if (!useWeth && balances.ethWei <= amountEthWei) {
+    throw new Error(
+      `Insufficient Base Sepolia ETH/WETH (${balances.ethFormatted} ETH, ${balances.wethFormatted} WETH) to rotate into USDC.`
+    );
+  }
+
+  if (useWeth) {
+    try {
+      return await tryTradingApiSwapBaseSepolia({
+        tokenIn: UNISWAP_TOKENS.baseSepolia.WETH,
+        tokenOut: UNISWAP_TOKENS.baseSepolia.USDC,
+        tokenInSymbol: "WETH",
+        tokenOutSymbol: "USDC",
+        amountInRaw: amountEthWei.toString(),
+        amountInFormatted: ethEquivalent.toFixed(5),
+        outDecimals: 6,
+        slippage,
+      });
+    } catch (apiErr) {
+      if (!isTradingApiUnavailableError(apiErr)) {
+        throw apiErr;
+      }
+    }
+  }
+
+  return executeDirectBaseSepoliaV3Swap({
+    poolTokenIn: UNISWAP_TOKENS.baseSepolia.WETH,
+    poolTokenOut: UNISWAP_TOKENS.baseSepolia.USDC,
+    sendNativeEth: !useWeth,
+    tokenInSymbol: useWeth ? "WETH" : "ETH",
+    tokenOutSymbol: "USDC",
+    amountInRaw: amountEthWei,
+    amountInFormatted: ethEquivalent.toFixed(5),
+    outDecimals: 6,
+    slippagePct: slippage,
+  });
 }

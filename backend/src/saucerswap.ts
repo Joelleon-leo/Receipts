@@ -1,21 +1,24 @@
 import {
+  AccountAllowanceApproveTransaction,
   ContractExecuteTransaction,
+  ContractId,
   Hbar,
   TokenAssociateTransaction,
 } from "@hashgraph/sdk";
 import { createPublicClient, encodeFunctionData, http, parseAbi } from "viem";
-import { getHederaConfig } from "./config.js";
+import { fetchWithRetry, getHederaConfig } from "./config.js";
 import { buildHashScanTxUrl, executeHederaTxWithRetry } from "./hcs.js";
+import type { Direction } from "./types.js";
 
 const HEDERA_TESTNET_RPC = "https://testnet.hashio.io/api";
 const MIRROR_NODE_BASE = "https://testnet.mirrornode.hedera.com/api/v1";
 
-// Official SaucerSwap V1 Router V3 & Testnet Token IDs
+// Official SaucerSwap V1 Router V3 & Testnet HTS Token IDs
 export const SAUCERSWAP_TESTNET = {
   routerContractId: "0.0.19264",
   routerEvmAddress: "0x0000000000000000000000000000000000004b40" as `0x${string}`,
-  whbarTokenId: "0.0.15057",
-  whbarEvmAddress: "0x0000000000000000000000000000000000003aD1" as `0x${string}`,
+  whbarTokenId: "0.0.15058",
+  whbarEvmAddress: "0x0000000000000000000000000000000000003aD2" as `0x${string}`,
   sauceTokenId: "0.0.1183558",
   sauceEvmAddress: "0x0000000000000000000000000000000000120f46" as `0x${string}`,
   sauceDecimals: 6,
@@ -24,7 +27,16 @@ export const SAUCERSWAP_TESTNET = {
 const SAUCERSWAP_ROUTER_ABI = parseAbi([
   "function getAmountsOut(uint amountIn, address[] path) view returns (uint[] amounts)",
   "function swapExactETHForTokens(uint amountOutMin, address[] path, address to, uint deadline) payable returns (uint[] amounts)",
+  "function swapExactTokensForETH(uint amountIn, uint amountOutMin, address[] path, address to, uint deadline) returns (uint[] amounts)",
 ]);
+
+export interface HederaAccountBalances {
+  accountId: string;
+  hbarTinybars: bigint;
+  sauceRaw: bigint;
+  hbarFormatted: string;
+  sauceFormatted: string;
+}
 
 export interface SaucerSwapQuote {
   amountInHbar: number;
@@ -43,10 +55,49 @@ export interface SaucerSwapTradeResult {
   expectedSauceFormatted: string;
   minSauceOutFormatted: string;
   priceImpactPct: number;
+  tokenInSymbol: string;
+  tokenOutSymbol: string;
+  amountInFormatted: string;
+  expectedOutFormatted: string;
 }
 
 function getHederaRpcClient() {
-  return createPublicClient({ transport: http(HEDERA_TESTNET_RPC) });
+  return createPublicClient({
+    transport: http(HEDERA_TESTNET_RPC, { timeout: 15_000, retryCount: 2 }),
+  });
+}
+
+/**
+ * Queries live Hedera Testnet HBAR and SAUCE balances from Mirror Node.
+ */
+export async function getHederaBalances(): Promise<HederaAccountBalances> {
+  const cfg = getHederaConfig();
+  const res = await fetchWithRetry(
+    `${MIRROR_NODE_BASE}/accounts/${encodeURIComponent(cfg.accountId)}`,
+    { headers: { accept: "application/json" } }
+  );
+  if (!res.ok) {
+    throw new Error(`Mirror Node balance check failed (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    balance?: {
+      balance?: number;
+      tokens?: Array<{ token_id: string; balance: number }>;
+    };
+  };
+  const hbarTinybars = BigInt(data.balance?.balance ?? 0);
+  const sauceToken = data.balance?.tokens?.find(
+    (t) => t.token_id === SAUCERSWAP_TESTNET.sauceTokenId
+  );
+  const sauceRaw = BigInt(sauceToken?.balance ?? 0);
+
+  return {
+    accountId: cfg.accountId,
+    hbarTinybars,
+    sauceRaw,
+    hbarFormatted: (Number(hbarTinybars) / 1e8).toFixed(4),
+    sauceFormatted: (Number(sauceRaw) / 10 ** SAUCERSWAP_TESTNET.sauceDecimals).toFixed(4),
+  };
 }
 
 /**
@@ -58,7 +109,9 @@ async function resolveOperatorEvmAddress(): Promise<`0x${string}`> {
   if (cfg.evmAddress && cfg.evmAddress.startsWith("0x")) {
     return cfg.evmAddress as `0x${string}`;
   }
-  const res = await fetch(`${MIRROR_NODE_BASE}/accounts/${encodeURIComponent(cfg.accountId)}`);
+  const res = await fetchWithRetry(
+    `${MIRROR_NODE_BASE}/accounts/${encodeURIComponent(cfg.accountId)}`
+  );
   if (!res.ok) {
     throw new Error(`Failed to look up Hedera EVM address (${res.status})`);
   }
@@ -78,11 +131,11 @@ export async function ensureSaucerSwapTokenAssociated(
 ): Promise<boolean> {
   const cfg = getHederaConfig();
   const url = `${MIRROR_NODE_BASE}/accounts/${encodeURIComponent(cfg.accountId)}/tokens?token.id=${encodeURIComponent(tokenId)}`;
-  const res = await fetch(url, { headers: { accept: "application/json" } });
+  const res = await fetchWithRetry(url, { headers: { accept: "application/json" } });
   if (res.ok) {
     const body = (await res.json()) as { tokens?: Array<{ token_id: string }> };
     if ((body.tokens?.length ?? 0) > 0) {
-      return false; // Already associated
+      return false;
     }
   }
 
@@ -118,7 +171,7 @@ export async function getSaucerSwapQuote(amountHbar: number): Promise<SaucerSwap
     SAUCERSWAP_TESTNET.sauceEvmAddress,
   ];
   const amountTinybars = BigInt(Math.round(amountHbar * 100_000_000));
-  const refTinybars = 10_000_000n; // 0.1 HBAR reference for price impact
+  const refTinybars = 10_000_000n;
 
   const [amounts, refAmounts] = await Promise.all([
     rpc.readContract({
@@ -154,28 +207,106 @@ export async function getSaucerSwapQuote(amountHbar: number): Promise<SaucerSwap
 }
 
 /**
- * Executes a real HBAR -> SAUCE swap on SaucerSwap Testnet (0.0.19264) via
- * Hedera ContractExecuteTransaction, enforcing slippage protection.
+ * Executes a real signal-aligned, balance-aware trade on SaucerSwap Testnet (0.0.19264):
+ *   - If signal predicts UP (HBAR growing) AND wallet holds enough SAUCE, rotates SAUCE -> HBAR.
+ *   - Otherwise spends held HBAR -> buys SAUCE via swapExactETHForTokens.
  */
 export async function executeSaucerSwapTrade(params: {
   amountHbar: number;
+  signalDirection?: Direction;
   maxSlippagePct?: number;
 }): Promise<SaucerSwapTradeResult> {
   const slippagePct = params.maxSlippagePct ?? 1.0;
   await ensureSaucerSwapTokenAssociated(SAUCERSWAP_TESTNET.sauceTokenId);
 
-  const quote = await getSaucerSwapQuote(params.amountHbar);
+  const [balances, quote] = await Promise.all([
+    getHederaBalances(),
+    getSaucerSwapQuote(params.amountHbar),
+  ]);
+
   if (quote.priceImpactPct > slippagePct) {
     throw new Error(
       `SaucerSwap guardrail aborted swap: price impact ${quote.priceImpactPct}% exceeds max ${slippagePct}%`
     );
   }
 
-  const expectedOut = BigInt(quote.expectedSauceRaw);
   const slippageBps = BigInt(Math.round(slippagePct * 100));
-  const amountOutMin = (expectedOut * (10_000n - slippageBps)) / 10_000n;
   const recipientEvm = await resolveOperatorEvmAddress();
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 300);
+
+  // If signal is UP (HBAR appreciates) and wallet holds enough SAUCE, rotate SAUCE -> HBAR
+  const sauceNeededForReverse = BigInt(quote.expectedSauceRaw);
+  if (
+    params.signalDirection === "UP" &&
+    sauceNeededForReverse > 0n &&
+    balances.sauceRaw >= sauceNeededForReverse
+  ) {
+    try {
+      const cfg = getHederaConfig();
+      const rpc = getHederaRpcClient();
+      const reversePath: [`0x${string}`, `0x${string}`] = [
+        SAUCERSWAP_TESTNET.sauceEvmAddress,
+        SAUCERSWAP_TESTNET.whbarEvmAddress,
+      ];
+      const reverseOut = await rpc.readContract({
+        address: SAUCERSWAP_TESTNET.routerEvmAddress,
+        abi: SAUCERSWAP_ROUTER_ABI,
+        functionName: "getAmountsOut",
+        args: [sauceNeededForReverse, reversePath],
+      });
+      const expectedTinybarsOut = reverseOut[1] ?? 0n;
+      const minHbarOutTinybars = (expectedTinybarsOut * (10_000n - slippageBps)) / 10_000n;
+
+      await executeHederaTxWithRetry(() =>
+        new AccountAllowanceApproveTransaction().approveTokenAllowance(
+          SAUCERSWAP_TESTNET.sauceTokenId,
+          cfg.accountId,
+          ContractId.fromString(SAUCERSWAP_TESTNET.routerContractId),
+          Number(sauceNeededForReverse)
+        )
+      );
+
+      const calldataHex = encodeFunctionData({
+        abi: SAUCERSWAP_ROUTER_ABI,
+        functionName: "swapExactTokensForETH",
+        args: [sauceNeededForReverse, minHbarOutTinybars, reversePath, recipientEvm, deadline],
+      });
+      const calldataBytes = Uint8Array.from(Buffer.from(calldataHex.slice(2), "hex"));
+
+      const { transactionId, receipt } = await executeHederaTxWithRetry(() =>
+        new ContractExecuteTransaction()
+          .setContractId(SAUCERSWAP_TESTNET.routerContractId)
+          .setGas(550_000)
+          .setFunctionParameters(calldataBytes)
+      );
+      if (receipt.status.toString() === "SUCCESS") {
+        const sauceInFmt = (
+          Number(sauceNeededForReverse) /
+          10 ** SAUCERSWAP_TESTNET.sauceDecimals
+        ).toFixed(4);
+        const hbarOutFmt = (Number(expectedTinybarsOut) / 1e8).toFixed(4);
+        return {
+          transactionId,
+          hashScanTxUrl: buildHashScanTxUrl(transactionId),
+          routerContractId: SAUCERSWAP_TESTNET.routerContractId,
+          amountInHbar: Number(hbarOutFmt),
+          expectedSauceFormatted: sauceInFmt,
+          minSauceOutFormatted: (Number(minHbarOutTinybars) / 1e8).toFixed(4),
+          priceImpactPct: quote.priceImpactPct,
+          tokenInSymbol: "SAUCE",
+          tokenOutSymbol: "HBAR",
+          amountInFormatted: sauceInFmt,
+          expectedOutFormatted: hbarOutFmt,
+        };
+      }
+    } catch {
+      // Fall back cleanly to HBAR -> SAUCE if HTS router spender allowance is unsupported
+    }
+  }
+
+  // Default / DOWN: spend held HBAR -> buy SAUCE
+  const expectedOut = BigInt(quote.expectedSauceRaw);
+  const amountOutMin = (expectedOut * (10_000n - slippageBps)) / 10_000n;
 
   const calldataHex = encodeFunctionData({
     abi: SAUCERSWAP_ROUTER_ABI,
@@ -206,5 +337,9 @@ export async function executeSaucerSwapTrade(params: {
       10 ** SAUCERSWAP_TESTNET.sauceDecimals
     ).toFixed(4),
     priceImpactPct: quote.priceImpactPct,
+    tokenInSymbol: "HBAR",
+    tokenOutSymbol: "SAUCE",
+    amountInFormatted: String(params.amountHbar),
+    expectedOutFormatted: quote.expectedSauceFormatted,
   };
 }
