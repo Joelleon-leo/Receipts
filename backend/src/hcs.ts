@@ -13,7 +13,7 @@ import {
   TransactionId,
   type TransactionReceipt,
 } from "@hashgraph/sdk";
-import { getDataDir, getHederaConfig } from "./config.js";
+import { fetchWithRetry, getDataDir, getHederaConfig } from "./config.js";
 import type {
   CommitVerificationResult,
   Direction,
@@ -392,7 +392,7 @@ export async function fetchMirrorTopicMessages(
   }
 
   const url = `${MIRROR_NODE_BASE}/topics/${encodeURIComponent(topicId)}/messages?${params.toString()}`;
-  const res = await fetch(url, { headers: { accept: "application/json" } });
+  const res = await fetchWithRetry(url, { headers: { accept: "application/json" } });
   if (!res.ok) {
     throw new Error(`Mirror Node HTTP ${res.status} fetching topic ${topicId}: ${await res.text()}`);
   }

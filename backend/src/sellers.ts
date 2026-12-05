@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getDataDir, getEnsParentDomain } from "./config.js";
+import { fetchWithRetry, getDataDir, getEnsParentDomain } from "./config.js";
 import {
   computeCommitmentHash,
   postCommitToHcs,
   postRevealToHcs,
 } from "./hcs.js";
+import { fetchUniswapEthUsdcPrice } from "./uniswap.js";
 import type {
   Direction,
   HcsSubmitResult,
@@ -100,10 +101,84 @@ function upsertStoredSecret(record: StoredSignalSecret): void {
   writeStoredSecrets(all);
 }
 
+export interface MarketContext {
+  coinbaseDeltaUsd?: number;
+  uniswapDeltaUsd?: number;
+}
+
+export interface LiveMarketFeed {
+  recentPrices: number[];
+  marketContext: MarketContext;
+  coinbaseSpot?: number;
+  uniswapPrice?: number;
+}
+
 /**
- * Computes real short-term price momentum from observed market ticks (oldest -> newest).
+ * Fetches same-source live market ticks matching the prediction horizon:
+ *   - ETH/USDC: 3 spaced Uniswap /quote samples (~10s Ethereum block order-flow)
+ *   - HBAR/SAUCE: Coinbase HBAR-USD spot + 1m trend
  */
-export function analyzePriceMomentum(recentPrices: number[]): {
+export async function fetchLiveMarketFeed(
+  pair: MarketPair,
+  options: { quick?: boolean } = {}
+): Promise<LiveMarketFeed> {
+  if (pair === "ETH/USDC") {
+    if (options.quick) {
+      const q1 = await fetchUniswapEthUsdcPrice();
+      await new Promise((r) => setTimeout(r, 1200));
+      const q2 = await fetchUniswapEthUsdcPrice();
+      return {
+        recentPrices: [q1.ethPriceUsd, q2.ethPriceUsd],
+        marketContext: {},
+        uniswapPrice: q2.ethPriceUsd,
+      };
+    }
+    const q1 = await fetchUniswapEthUsdcPrice();
+    await new Promise((r) => setTimeout(r, 5_000));
+    const q2 = await fetchUniswapEthUsdcPrice();
+    await new Promise((r) => setTimeout(r, 5_000));
+    let q3 = await fetchUniswapEthUsdcPrice();
+    if (q3.ethPriceUsd === q1.ethPriceUsd) {
+      await new Promise((r) => setTimeout(r, 4_000));
+      q3 = await fetchUniswapEthUsdcPrice();
+    }
+    return {
+      recentPrices: [q1.ethPriceUsd, q2.ethPriceUsd, q3.ethPriceUsd],
+      marketContext: {},
+      uniswapPrice: q3.ethPriceUsd,
+    };
+  }
+
+  const res = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot", {
+    headers: { accept: "application/json" },
+  });
+  const body = (await res.json()) as { data?: { amount?: string } };
+  const p1 = Number(body.data?.amount);
+  await new Promise((r) => setTimeout(r, 1500));
+  const res2 = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot", {
+    headers: { accept: "application/json" },
+  });
+  const body2 = (await res2.json()) as { data?: { amount?: string } };
+  const p2 = Number(body2.data?.amount) || p1;
+
+  if (!Number.isFinite(p1) || p1 <= 0) {
+    throw new Error("Unable to fetch live HBAR-USD spot price from Coinbase.");
+  }
+
+  return {
+    recentPrices: [p1, p2],
+    marketContext: {},
+    coinbaseSpot: p2,
+  };
+}
+
+/**
+ * Computes real quant directional signal using same-source SMA + recent order-flow slope.
+ */
+export function analyzePriceMomentum(
+  recentPrices: number[],
+  _marketContext?: MarketContext
+): {
   direction: Direction;
   targetMovePct: number;
   rationale: string;
@@ -123,10 +198,11 @@ export function analyzePriceMomentum(recentPrices: number[]): {
   const magnitude = Math.max(0.05, Math.min(2.5, Math.abs(pctFromAvg) + 0.15));
   const targetMovePct = Number(magnitude.toFixed(2));
 
+  const fmt = (n: number) => (n < 1 ? n.toFixed(5) : n.toFixed(2));
   return {
     direction,
     targetMovePct,
-    rationale: `Latest price ${latest.toFixed(2)} vs SMA(${recentPrices.length}) ${avg.toFixed(2)} (${pctFromFirst >= 0 ? "+" : ""}${pctFromFirst.toFixed(3)}% trend)`,
+    rationale: `Live $${fmt(latest)} vs SMA(${recentPrices.length}) $${fmt(avg)} (${pctFromFirst >= 0 ? "+" : ""}${pctFromFirst.toFixed(3)}% live slope)`,
   };
 }
 
@@ -135,12 +211,13 @@ export function generatePredictionForSeller(params: {
   windowId: string;
   pair: MarketPair;
   recentPrices: number[];
+  marketContext?: MarketContext;
 }): SignalPrediction {
   const configs = getSellerConfigs();
   const cfg = configs[params.sellerId];
 
   if (params.sellerId === "momentum") {
-    const analysis = analyzePriceMomentum(params.recentPrices);
+    const analysis = analyzePriceMomentum(params.recentPrices, params.marketContext);
     return {
       sellerId: "momentum",
       ensName: cfg.ensName,
@@ -169,7 +246,7 @@ export function generatePredictionForSeller(params: {
 
   // fakealpha makes noisy predictions and relies on hiding losses / backdating wins
   const contrarianBias = crypto.randomInt(0, 100) < 35;
-  const momentum = analyzePriceMomentum(params.recentPrices);
+  const momentum = analyzePriceMomentum(params.recentPrices, params.marketContext);
   const direction: Direction = contrarianBias
     ? momentum.direction
     : momentum.direction === "UP"
@@ -197,6 +274,7 @@ export async function commitSellerPrediction(params: {
   windowId: string;
   pair: MarketPair;
   recentPrices: number[];
+  marketContext?: MarketContext;
   windowStartMs: number;
   windowEndMs: number;
 }): Promise<StoredSignalSecret> {
@@ -206,6 +284,7 @@ export async function commitSellerPrediction(params: {
     windowId: params.windowId,
     pair: params.pair,
     recentPrices: params.recentPrices,
+    ...(params.marketContext ? { marketContext: params.marketContext } : {}),
   });
 
   const salt = crypto.randomBytes(16).toString("hex");
