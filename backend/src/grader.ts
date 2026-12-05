@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { getDataDir } from "./config.js";
+import { fetchWithRetry, getDataDir } from "./config.js";
 import {
   buildHashScanTopicUrl,
   fetchMirrorTopicMessages,
@@ -68,7 +68,7 @@ export async function captureStartPriceSnapshot(params: {
     return snap;
   }
 
-  const res = await fetch("https://api.coinbase.com/v2/prices/HBAR-USD/spot");
+  const res = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot");
   const body = (await res.json()) as { data?: { amount?: string } };
   const hbarUsd = Number(body.data?.amount);
   if (!Number.isFinite(hbarUsd) || hbarUsd <= 0) {
@@ -102,7 +102,7 @@ export async function captureEndPriceSnapshot(
     return updated;
   }
 
-  const res = await fetch("https://api.coinbase.com/v2/prices/HBAR-USD/spot");
+  const res = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot");
   const body = (await res.json()) as { data?: { amount?: string } };
   const hbarUsd = Number(body.data?.amount);
   if (!Number.isFinite(hbarUsd) || hbarUsd <= 0) {
@@ -130,12 +130,13 @@ function classifyDirectionMove(
  */
 export async function gradeAllFromMirrorNode(
   topicId: string,
-  options: { nowMs?: number } = {}
+  options: { nowMs?: number; messages?: MirrorTopicMessage[] } = {}
 ): Promise<SellerScoreSummary[]> {
   const nowMs = options.nowMs ?? Date.now();
   const sellerConfigs = getSellerConfigs();
   const snapshots = readWindowSnapshots();
-  const messages = await fetchMirrorTopicMessages(topicId, { limit: 100, order: "asc" });
+  const messages =
+    options.messages ?? (await fetchMirrorTopicMessages(topicId, { limit: 100, order: "asc" }));
 
   // Index commits and reveals by `${sellerId}::${windowId}`
   const commits = new Map<string, MirrorTopicMessage>();
@@ -165,6 +166,20 @@ export async function gradeAllFromMirrorNode(
     const revealMsg = reveals.get(key) ?? null;
     const reveal = revealMsg?.parsed?.type === "REVEAL" ? (revealMsg.parsed as HcsRevealPayload) : null;
     const snap = snapshots.find((s) => s.windowId === commit.windowId);
+    const proof = verifyCommitAndReveal(commitMsg, revealMsg);
+
+    // Paid on-demand x402 execution signals (without benchmark price snapshots) are
+    // signal deliveries rather than accuracy-graded market rounds.
+    const isAdHocX402Delivery =
+      !snap &&
+      !revealMsg &&
+      (commit.windowId.startsWith("X402-SIG-") ||
+        commit.windowId.startsWith("HBAR-SAUCE-") ||
+        commit.windowId.startsWith("ETH-USDC-"));
+    if (isAdHocX402Delivery) {
+      continue;
+    }
+
     const windowClosed = nowMs >= commit.windowEndMs || snap?.endPriceUsd !== undefined;
 
     let verdict: WindowVerdict = "PENDING";
@@ -177,8 +192,6 @@ export async function gradeAllFromMirrorNode(
       actualDirection = moved.actualDirection;
       actualMovePct = moved.movePct;
     }
-
-    const proof = verifyCommitAndReveal(commitMsg, revealMsg);
 
     if (!proof.committedBeforeWindowStart) {
       verdict = "CHEATER_BACKDATED";

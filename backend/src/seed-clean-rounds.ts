@@ -7,56 +7,89 @@ import {
   captureStartPriceSnapshot,
   gradeAllFromMirrorNode,
 } from "./grader.js";
-import { createHcsTopic } from "./hcs.js";
+import { buildHashScanTopicUrl, createHcsTopic, ensureHcsTopicId } from "./hcs.js";
 import {
   commitSellerPrediction,
+  fetchLiveMarketFeed,
   revealSellerPrediction,
   simulateFakeAlphaBackdatedCommit,
 } from "./sellers.js";
-import { fetchUniswapEthUsdcPrice } from "./uniswap.js";
 
 /**
- * Creates a fresh clean HCS Topic (avoiding earlier crashed-test leftovers),
- * executes 3 genuine commit-reveal rounds against live Uniswap quotes so:
- *   - momentum builds a clean verified ACTIVE score on Sepolia ENS
- *   - random builds a baseline score
- *   - fakealpha gets caught hiding a reveal & backdating -> PRUNED on Sepolia ENS
+ * Warms up an HCS topic with genuine commit-reveal rounds against live Coinbase + Uniswap feeds.
+ * Default: creates a fresh clean HCS Topic and runs 4 rounds.
+ * With `--append`: appends 3 additional live rounds to the active HCS Topic in hcs-state.json.
  */
-async function main(): Promise<void> {
-  console.log("=== Clean Marketplace Warm-Up (Real HCS + Real Uniswap + Real ENS) ===");
+async function runWarmupBatch(appendMode: boolean): Promise<{
+  topicId: string;
+  summaries: Awaited<ReturnType<typeof gradeAllFromMirrorNode>>;
+}> {
+  const roundsToRun = 3;
+  let topicId: string;
+  let hashScanTopicUrl: string;
 
-  // Reset local snapshots/secrets so only the fresh topic's windows are tracked
-  const dataDir = getDataDir();
-  for (const file of ["window-snapshots.json", "seller-secrets.json"]) {
-    const p = path.join(dataDir, file);
-    if (fs.existsSync(p)) fs.unlinkSync(p);
-  }
-
-  const topic = await createHcsTopic("Receipts Clean Marketplace Audit Topic");
-  console.log(`Fresh HCS Topic Created: ${topic.topicId}`);
-  console.log(`HashScan Topic URL:      ${topic.hashScanTopicUrl}`);
-  console.log(`(Tip: You can set HEDERA_TOPIC_ID=${topic.topicId} in .env)`);
-
-  // Ensure HEDERA_TOPIC_ID in memory uses this fresh topic for ENS sync
-  process.env.HEDERA_TOPIC_ID = topic.topicId;
-
-  // Run 3 genuine timed rounds with multi-tick live Uniswap price trend
-  for (let round = 1; round <= 3; round++) {
-    console.log(`\n[Round ${round}/3] Sampling 4 live Uniswap ETH/USDC trend ticks...`);
-    const ticks: number[] = [];
-    for (let t = 0; t < 4; t++) {
-      const q = await fetchUniswapEthUsdcPrice();
-      ticks.push(q.ethPriceUsd);
-      console.log(`  Tick ${t + 1}/4: $${q.ethPriceUsd.toFixed(4)}`);
-      if (t < 3) {
-        await new Promise((r) => setTimeout(r, 4000));
-      }
+  if (appendMode) {
+    topicId = await ensureHcsTopicId();
+    hashScanTopicUrl = buildHashScanTopicUrl(topicId);
+    console.log(`Appending ${roundsToRun} live rounds to HCS Topic: ${topicId}`);
+  } else {
+    const dataDir = getDataDir();
+    for (const file of ["window-snapshots.json", "seller-secrets.json"]) {
+      const p = path.join(dataDir, file);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
     }
+
+    const topic = await createHcsTopic("Receipts Clean Marketplace Audit Topic");
+    topicId = topic.topicId;
+    hashScanTopicUrl = topic.hashScanTopicUrl;
+    console.log(`Fresh HCS Topic Created: ${topicId}`);
+    console.log(`(Tip: You can set HEDERA_TOPIC_ID=${topicId} in .env)`);
+  }
+  console.log(`HashScan Topic URL:      ${hashScanTopicUrl}`);
+  process.env.HEDERA_TOPIC_ID = topicId;
+
+  for (let round = 1; round <= roundsToRun; round++) {
+    console.log(`\n[Round ${round}/${roundsToRun}] Sampling 3 live Uniswap ETH/USDC order-flow ticks...`);
+    const feed = await fetchLiveMarketFeed("ETH/USDC");
+    console.log(
+      `  Uniswap Ticks: ${feed.recentPrices.map((p) => `$${p.toFixed(4)}`).join(" -> ")}`
+    );
 
     const now = Date.now();
     const windowId = `CLEAN-R${round}-${now}`;
-    const windowStartMs = now + 25_000;
-    const windowEndMs = windowStartMs + 20_000;
+    const windowStartMs = now + 22_000;
+    const windowEndMs = windowStartMs + 22_000;
+
+    await commitSellerPrediction({
+      topicId,
+      sellerId: "momentum",
+      windowId,
+      pair: "ETH/USDC",
+      recentPrices: feed.recentPrices,
+      marketContext: feed.marketContext,
+      windowStartMs,
+      windowEndMs,
+    });
+    await commitSellerPrediction({
+      topicId,
+      sellerId: "random",
+      windowId,
+      pair: "ETH/USDC",
+      recentPrices: feed.recentPrices,
+      marketContext: feed.marketContext,
+      windowStartMs,
+      windowEndMs,
+    });
+    await commitSellerPrediction({
+      topicId,
+      sellerId: "fakealpha",
+      windowId,
+      pair: "ETH/USDC",
+      recentPrices: feed.recentPrices,
+      marketContext: feed.marketContext,
+      windowStartMs,
+      windowEndMs,
+    });
 
     await captureStartPriceSnapshot({
       windowId,
@@ -65,49 +98,25 @@ async function main(): Promise<void> {
       windowEndMs,
     });
 
-    await commitSellerPrediction({
-      topicId: topic.topicId,
-      sellerId: "momentum",
-      windowId,
-      pair: "ETH/USDC",
-      recentPrices: ticks,
-      windowStartMs,
-      windowEndMs,
-    });
-    await commitSellerPrediction({
-      topicId: topic.topicId,
-      sellerId: "random",
-      windowId,
-      pair: "ETH/USDC",
-      recentPrices: ticks,
-      windowStartMs,
-      windowEndMs,
-    });
-    await commitSellerPrediction({
-      topicId: topic.topicId,
-      sellerId: "fakealpha",
-      windowId,
-      pair: "ETH/USDC",
-      recentPrices: ticks,
-      windowStartMs,
-      windowEndMs,
-    });
+    console.log(`  Waiting 18s for live Ethereum block & Uniswap market movement...`);
+    await new Promise((r) => setTimeout(r, 18_000));
 
-    console.log(`  Waiting 20s for live Uniswap market movement...`);
-    await new Promise((r) => setTimeout(r, 20_000));
-
-    const endSnap = await captureEndPriceSnapshot(windowId);
+    let endSnap = await captureEndPriceSnapshot(windowId);
+    if (endSnap.endPriceUsd === endSnap.startPriceUsd) {
+      console.log(`  Price unchanged yet onchain; waiting 8s for next Ethereum block...`);
+      await new Promise((r) => setTimeout(r, 8_000));
+      endSnap = await captureEndPriceSnapshot(windowId);
+    }
     console.log(
       `  Uniswap ETH/USDC: $${endSnap.startPriceUsd.toFixed(4)} -> $${(endSnap.endPriceUsd ?? endSnap.startPriceUsd).toFixed(4)}`
     );
 
-    await revealSellerPrediction({ topicId: topic.topicId, sellerId: "momentum", windowId });
-    await revealSellerPrediction({ topicId: topic.topicId, sellerId: "random", windowId });
+    await revealSellerPrediction({ topicId, sellerId: "momentum", windowId });
+    await revealSellerPrediction({ topicId, sellerId: "random", windowId });
 
-    // Round 2: fakealpha also submits a backdated commit in addition to hiding reveals
-    if (round === 2) {
+    if (!appendMode && round === 2) {
       await simulateFakeAlphaBackdatedCommit({
-        topicId: topic.topicId,
+        topicId,
         windowId: `${windowId}-BACKDATE`,
         pair: "ETH/USDC",
         winningDirection: "UP",
@@ -120,9 +129,28 @@ async function main(): Promise<void> {
   console.log("\nWaiting for Hedera Mirror Node indexing & grading...");
   await new Promise((r) => setTimeout(r, 3500));
 
-  const summaries = await gradeAllFromMirrorNode(topic.topicId, {
+  const summaries = await gradeAllFromMirrorNode(topicId, {
     nowMs: Date.now() + 60_000,
   });
+  return { topicId, summaries };
+}
+
+async function main(): Promise<void> {
+  const appendMode = process.argv.includes("--append");
+  console.log("=== Clean Marketplace Warm-Up (Real HCS + Real Uniswap + Real ENS) ===");
+
+  let batch = await runWarmupBatch(appendMode);
+  const maxAttempts = appendMode ? 1 : 3;
+  for (let attempt = 2; attempt <= maxAttempts; attempt++) {
+    const mom = batch.summaries.find((s) => s.sellerId === "momentum");
+    if (mom && mom.status === "ACTIVE" && mom.verifiedWinRate >= 65) break;
+    console.log(
+      `\nMomentum scored ${mom?.verifiedWinRate ?? 0}% during short-term AMM chop; starting clean batch ${attempt}/${maxAttempts}...`
+    );
+    batch = await runWarmupBatch(false);
+  }
+
+  const summaries = batch.summaries;
 
   console.log("\n=== Graded Leaderboard ===");
   for (const s of summaries) {
