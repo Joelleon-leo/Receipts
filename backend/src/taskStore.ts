@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getDataDir } from "./config.js";
+import { dbFetchTasks, dbGetCachedTasks, dbUpsertTask, initDatabase } from "./db.js";
 import {
   buildHashScanTopicUrl,
   buildHashScanTxUrl,
@@ -16,6 +17,8 @@ function getTasksPath(): string {
 }
 
 export function readStoredTasks(): AgentTaskRecord[] {
+  const cached = dbGetCachedTasks();
+  if (cached) return [...cached];
   const filePath = getTasksPath();
   if (!fs.existsSync(filePath)) return [];
   try {
@@ -38,15 +41,18 @@ export function upsertStoredTask(task: AgentTaskRecord): AgentTaskRecord {
     .sort((a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso))
     .slice(0, MAX_TASKS_STORED);
   fs.writeFileSync(getTasksPath(), JSON.stringify(trimmed, null, 2), "utf8");
+  dbUpsertTask(task);
   return task;
 }
 
 /**
- * Returns local persistent task runs merged with immutable AGENT_DECISION entries
+ * Returns local/PostgreSQL persistent task runs merged with immutable AGENT_DECISION entries
  * from Hedera Mirror Node so cold deployments still render verified onchain history.
  */
 export async function getAllAgentTasks(): Promise<AgentTaskRecord[]> {
-  const stored = readStoredTasks();
+  await initDatabase();
+  const dbRows = await dbFetchTasks();
+  const stored = dbRows ?? readStoredTasks();
   try {
     const topicId = await ensureHcsTopicId();
     const topicUrl = buildHashScanTopicUrl(topicId);

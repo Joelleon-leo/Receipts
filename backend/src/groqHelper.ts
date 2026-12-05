@@ -15,32 +15,59 @@ export async function invokeGroqWithFallback(params: {
   modelUsed: string;
 }> {
   const groqCfg = getGroqConfig();
-  const groq = new Groq({ apiKey: groqCfg.apiKey });
+  const groq = new Groq({
+    apiKey: groqCfg.apiKey,
+    timeout: 25_000,
+    maxRetries: 3,
+  });
 
   let lastModelError: unknown;
   for (const model of groqCfg.modelCandidates) {
-    try {
-      const completion = await groq.chat.completions.create({
-        model,
-        temperature: params.temperature ?? 0,
-        messages: params.messages,
-        ...(params.tools ? { tools: params.tools } : {}),
-        ...(params.toolChoice ? { tool_choice: params.toolChoice } : {}),
-      });
-      return { completion, modelUsed: model };
-    } catch (err) {
-      lastModelError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isModelUnavailable =
-        msg.includes("model_not_found") ||
-        msg.includes("does not exist") ||
-        msg.includes("decommissioned") ||
-        msg.includes("tool") ||
-        (typeof err === "object" &&
-          err !== null &&
-          "status" in err &&
-          (err as { status?: number }).status === 404);
-      if (!isModelUnavailable) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+        }
+        const completion = await groq.chat.completions.create({
+          model,
+          temperature: params.temperature ?? 0,
+          messages: params.messages,
+          ...(params.tools ? { tools: params.tools } : {}),
+          ...(params.toolChoice ? { tool_choice: params.toolChoice } : {}),
+        });
+        return { completion, modelUsed: model };
+      } catch (err) {
+        lastModelError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const lower = msg.toLowerCase();
+        const status =
+          typeof err === "object" && err !== null && "status" in err
+            ? (err as { status?: number }).status
+            : undefined;
+
+        const isTransientNet =
+          lower.includes("connection error") ||
+          lower.includes("fetch failed") ||
+          lower.includes("econnreset") ||
+          lower.includes("etimedout") ||
+          lower.includes("timeout") ||
+          status === 429 ||
+          (status !== undefined && status >= 500);
+
+        if (isTransientNet && attempt < 2) {
+          continue;
+        }
+
+        const isModelUnavailable =
+          msg.includes("model_not_found") ||
+          msg.includes("does not exist") ||
+          msg.includes("decommissioned") ||
+          msg.includes("tool") ||
+          status === 404;
+
+        if (isModelUnavailable || isTransientNet) {
+          break;
+        }
         throw err;
       }
     }

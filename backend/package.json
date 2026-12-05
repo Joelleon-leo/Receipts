@@ -14,7 +14,8 @@
     "test:grader": "tsx src/test-grader.ts",
     "test:ens": "tsx src/test-ens.ts",
     "test:buyer": "tsx src/test-buyer.ts",
-    "seed:clean": "tsx src/seed-clean-rounds.ts"
+    "seed:clean": "tsx src/seed-clean-rounds.ts",
+    "verify:round": "tsx src/verify-round.ts"
   },
   "keywords": [],
   "author": "",
@@ -30,12 +31,14 @@
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "groq-sdk": "^1.6.0",
+    "pg": "^8.23.1",
     "viem": "^2.58.8"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

@@ -1,12 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fetchWithRetry, getDataDir } from "./config.js";
+import { getDataDir } from "./config.js";
+import { dbGetCachedSnapshots, dbUpsertSnapshot } from "./db.js";
 import {
   buildHashScanTopicUrl,
+  computeCommitmentHash,
   fetchMirrorTopicMessages,
   getSellerIds,
   verifyCommitAndReveal,
 } from "./hcs.js";
+import { getSaucerSwapQuote } from "./saucerswap.js";
 import { getSellerConfigs } from "./sellers.js";
 import type {
   Direction,
@@ -27,6 +30,8 @@ function getSnapshotsPath(): string {
 }
 
 export function readWindowSnapshots(): WindowPriceSnapshot[] {
+  const cached = dbGetCachedSnapshots();
+  if (cached) return [...cached];
   const filePath = getSnapshotsPath();
   if (!fs.existsSync(filePath)) return [];
   return JSON.parse(fs.readFileSync(filePath, "utf8")) as WindowPriceSnapshot[];
@@ -42,6 +47,7 @@ export function saveWindowSnapshot(snapshot: WindowPriceSnapshot): void {
     existing.push(snapshot);
   }
   fs.writeFileSync(getSnapshotsPath(), JSON.stringify(existing, null, 2), "utf8");
+  dbUpsertSnapshot(snapshot);
 }
 
 /**
@@ -61,6 +67,7 @@ export async function captureStartPriceSnapshot(params: {
       pair: params.pair,
       windowStartMs: params.windowStartMs,
       windowEndMs: params.windowEndMs,
+      startCapturedAtIso: new Date().toISOString(),
       startPriceUsd: uni.ethPriceUsd,
       priceSource: `Uniswap Trading API (${uni.source})`,
     };
@@ -68,19 +75,17 @@ export async function captureStartPriceSnapshot(params: {
     return snap;
   }
 
-  const res = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot");
-  const body = (await res.json()) as { data?: { amount?: string } };
-  const hbarUsd = Number(body.data?.amount);
-  if (!Number.isFinite(hbarUsd) || hbarUsd <= 0) {
-    throw new Error("Failed to fetch live HBAR-USD start price.");
-  }
+  const q = await getSaucerSwapQuote(1);
+  const saucePerHbar = Number(q.expectedSauceFormatted);
+  if (!Number.isFinite(saucePerHbar) || saucePerHbar <= 0) throw new Error("Missing SAUCE per HBAR opening quote.");
   const snap: WindowPriceSnapshot = {
     windowId: params.windowId,
     pair: params.pair,
     windowStartMs: params.windowStartMs,
     windowEndMs: params.windowEndMs,
-    startPriceUsd: hbarUsd,
-    priceSource: "Coinbase Spot HBAR-USD",
+    startCapturedAtIso: new Date().toISOString(),
+    startPriceUsd: saucePerHbar,
+    priceSource: "SaucerSwap Testnet V1 Router (SAUCE per HBAR)",
   };
   saveWindowSnapshot(snap);
   return snap;
@@ -97,20 +102,22 @@ export async function captureEndPriceSnapshot(
 
   if (snap.pair === "ETH/USDC") {
     const uni = await fetchUniswapEthUsdcPrice();
-    const updated: WindowPriceSnapshot = { ...snap, endPriceUsd: uni.ethPriceUsd };
+    const updated: WindowPriceSnapshot = { ...snap, endCapturedAtIso: new Date().toISOString(), endPriceUsd: uni.ethPriceUsd };
     saveWindowSnapshot(updated);
     return updated;
   }
 
-  const res = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot");
-  const body = (await res.json()) as { data?: { amount?: string } };
-  const hbarUsd = Number(body.data?.amount);
-  if (!Number.isFinite(hbarUsd) || hbarUsd <= 0) {
-    throw new Error("Failed to fetch live HBAR-USD end price.");
+  if (snap.priceSource.includes("SaucerSwap")) {
+    const q = await getSaucerSwapQuote(1);
+    const saucePerHbar = Number(q.expectedSauceFormatted);
+    if (Number.isFinite(saucePerHbar) && saucePerHbar > 0) {
+      const updated: WindowPriceSnapshot = { ...snap, endCapturedAtIso: new Date().toISOString(), endPriceUsd: saucePerHbar };
+      saveWindowSnapshot(updated);
+      return updated;
+    }
   }
-  const updated: WindowPriceSnapshot = { ...snap, endPriceUsd: hbarUsd };
-  saveWindowSnapshot(updated);
-  return updated;
+
+  throw new Error("Missing matching SAUCE per HBAR closing benchmark.");
 }
 
 function classifyDirectionMove(
@@ -130,13 +137,13 @@ function classifyDirectionMove(
  */
 export async function gradeAllFromMirrorNode(
   topicId: string,
-  options: { nowMs?: number; messages?: MirrorTopicMessage[] } = {}
+  options: { nowMs?: number; messages?: MirrorTopicMessage[]; snapshots?: WindowPriceSnapshot[] } = {}
 ): Promise<SellerScoreSummary[]> {
   const nowMs = options.nowMs ?? Date.now();
   const sellerConfigs = getSellerConfigs();
-  const snapshots = readWindowSnapshots();
+  const snapshots = options.snapshots ?? readWindowSnapshots();
   const messages =
-    options.messages ?? (await fetchMirrorTopicMessages(topicId, { limit: 100, order: "asc" }));
+    options.messages ?? (await fetchMirrorTopicMessages(topicId, { limit: 100, order: "asc", maxPages: Infinity }));
 
   // Index commits and reveals by `${sellerId}::${windowId}`
   const commits = new Map<string, MirrorTopicMessage>();
@@ -180,14 +187,20 @@ export async function gradeAllFromMirrorNode(
       continue;
     }
 
-    const windowClosed = nowMs >= commit.windowEndMs || snap?.endPriceUsd !== undefined;
+    const graceMs = 4_000;
+    const windowClosed = nowMs >= commit.windowEndMs + graceMs;
 
     let verdict: WindowVerdict = "PENDING";
     let reason = "Window still active";
     let actualDirection: Direction | "FLAT" | null = null;
     let actualMovePct: number | null = null;
 
-    if (snap?.endPriceUsd !== undefined) {
+    const validBenchmark = snap?.pair === commit.pair && snap.startCapturedAtIso && snap.endCapturedAtIso &&
+      Date.parse(snap.startCapturedAtIso) >= commit.windowStartMs &&
+      Date.parse(snap.startCapturedAtIso) < commit.windowEndMs &&
+      Date.parse(snap.endCapturedAtIso) >= commit.windowEndMs &&
+      (snap.pair === "ETH/USDC" ? snap.priceSource.includes("ETHEREUM_MAINNET") : snap.priceSource.includes("SAUCE per HBAR"));
+    if (validBenchmark && snap?.endPriceUsd !== undefined) {
       const moved = classifyDirectionMove(snap.startPriceUsd, snap.endPriceUsd);
       actualDirection = moved.actualDirection;
       actualMovePct = moved.movePct;
@@ -202,15 +215,33 @@ export async function gradeAllFromMirrorNode(
     } else if (!revealMsg && windowClosed) {
       verdict = "AUTO_LOSS_NO_REVEAL";
       reason = proof.reason;
+    } else if (reveal && windowClosed && !validBenchmark) {
+      verdict = "UNGRADABLE";
+      reason = "Missing matching benchmark observations at the declared window boundaries";
     } else if (reveal && proof.valid && snap?.endPriceUsd !== undefined) {
-      if (actualDirection === reveal.direction) {
+      if (actualDirection === "FLAT") {
+        verdict = "NEUTRAL";
+        reason = "Flat market close (0.0000% move — excluded from wins/losses)";
+      } else if (actualDirection === reveal.direction) {
         verdict = "WIN";
-        reason = `Matched Uniswap move (${actualMovePct! >= 0 ? "+" : ""}${actualMovePct}%)`;
+        reason = `Matched ${snap.priceSource} move (${actualMovePct! >= 0 ? "+" : ""}${actualMovePct}%)`;
       } else {
         verdict = "LOSS";
         reason = `Predicted ${reveal.direction} vs actual ${actualDirection} (${actualMovePct! >= 0 ? "+" : ""}${actualMovePct}%)`;
       }
     }
+
+    const legacyHash = reveal
+      ? computeCommitmentHash({
+          windowId: reveal.windowId,
+          pair: reveal.pair,
+          direction: reveal.direction,
+          targetMovePct: reveal.targetMovePct,
+          salt: reveal.salt,
+        })
+      : "";
+    const commitmentFormat: "v1-pipe" | "v2-canonical-json" =
+      reveal && legacyHash === commit.commitmentHash ? "v1-pipe" : "v2-canonical-json";
 
     historyBySeller[commit.sellerId].push({
       windowId: commit.windowId,
@@ -219,11 +250,19 @@ export async function gradeAllFromMirrorNode(
       pair: commit.pair,
       windowStartIso: new Date(commit.windowStartMs).toISOString(),
       windowEndIso: new Date(commit.windowEndMs).toISOString(),
+      windowStartMs: commit.windowStartMs,
+      windowEndMs: commit.windowEndMs,
       startPriceUsd: snap?.startPriceUsd ?? null,
       endPriceUsd: snap?.endPriceUsd ?? null,
       actualMovePct,
       actualDirection,
       predictedDirection: reveal?.direction ?? null,
+      targetMovePct: reveal?.targetMovePct ?? null,
+      salt: reveal?.salt ?? null,
+      commitmentHash: commit.commitmentHash,
+      commitmentFormat,
+      commitConsensusTimestamp: commitMsg.consensusTimestamp,
+      priceSource: snap?.priceSource ?? null,
       verdict,
       reason,
       commitSequenceNumber: commitMsg.sequenceNumber,
@@ -236,7 +275,7 @@ export async function gradeAllFromMirrorNode(
   return getSellerIds().map((sellerId) => {
     const cfg = sellerConfigs[sellerId];
     const records = historyBySeller[sellerId];
-    const graded = records.filter((r) => r.verdict !== "PENDING");
+    const graded = records.filter((r) => r.verdict !== "PENDING" && r.verdict !== "NEUTRAL" && r.verdict !== "UNGRADABLE");
 
     const wins = graded.filter((r) => r.verdict === "WIN").length;
     const losses = graded.filter((r) => r.verdict === "LOSS").length;

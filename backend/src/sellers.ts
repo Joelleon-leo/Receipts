@@ -2,11 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fetchWithRetry, getDataDir, getEnsParentDomain } from "./config.js";
+import { dbGetCachedSecrets, dbUpsertSecret } from "./db.js";
 import {
-  computeCommitmentHash,
+  computeCanonicalCommitmentHash,
   postCommitToHcs,
   postRevealToHcs,
 } from "./hcs.js";
+import { getSaucerSwapQuote } from "./saucerswap.js";
 import { fetchUniswapEthUsdcPrice } from "./uniswap.js";
 import type {
   Direction,
@@ -77,6 +79,8 @@ function getSecretsPath(): string {
 }
 
 export function readStoredSecrets(): StoredSignalSecret[] {
+  const cached = dbGetCachedSecrets<StoredSignalSecret>();
+  if (cached) return [...cached];
   const filePath = getSecretsPath();
   if (!fs.existsSync(filePath)) return [];
   const raw = fs.readFileSync(filePath, "utf8");
@@ -99,6 +103,7 @@ function upsertStoredSecret(record: StoredSignalSecret): void {
     all.push(record);
   }
   writeStoredSecrets(all);
+  dbUpsertSecret(record);
 }
 
 export interface MarketContext {
@@ -149,27 +154,14 @@ export async function fetchLiveMarketFeed(
     };
   }
 
-  const res = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot", {
-    headers: { accept: "application/json" },
-  });
-  const body = (await res.json()) as { data?: { amount?: string } };
-  const p1 = Number(body.data?.amount);
-  await new Promise((r) => setTimeout(r, 1500));
-  const res2 = await fetchWithRetry("https://api.coinbase.com/v2/prices/HBAR-USD/spot", {
-    headers: { accept: "application/json" },
-  });
-  const body2 = (await res2.json()) as { data?: { amount?: string } };
-  const p2 = Number(body2.data?.amount) || p1;
-
-  if (!Number.isFinite(p1) || p1 <= 0) {
-    throw new Error("Unable to fetch live HBAR-USD spot price from Coinbase.");
+  const first = Number((await getSaucerSwapQuote(1)).expectedSauceFormatted);
+  await new Promise((resolve) => setTimeout(resolve, options.quick ? 800 : 1500));
+  const second = Number((await getSaucerSwapQuote(1)).expectedSauceFormatted);
+  if (![first, second].every(price => Number.isFinite(price) && price > 0)) {
+    throw new Error("Missing SAUCE per HBAR quotes.");
   }
+  return { recentPrices: [first, second], marketContext: {} };
 
-  return {
-    recentPrices: [p1, p2],
-    marketContext: {},
-    coinbaseSpot: p2,
-  };
 }
 
 /**
@@ -288,9 +280,13 @@ export async function commitSellerPrediction(params: {
   });
 
   const salt = crypto.randomBytes(16).toString("hex");
-  const commitmentHash = computeCommitmentHash({
-    windowId: prediction.windowId,
+  const commitmentHash = computeCanonicalCommitmentHash({
+    sellerId: params.sellerId,
+    ensName: cfg.ensName,
     pair: prediction.pair,
+    windowId: prediction.windowId,
+    windowStartMs: params.windowStartMs,
+    windowEndMs: params.windowEndMs,
     direction: prediction.direction,
     targetMovePct: prediction.targetMovePct,
     salt,
@@ -379,9 +375,13 @@ export async function simulateFakeAlphaBackdatedCommit(params: {
   const cfg = getSellerConfigs().fakealpha;
   const salt = crypto.randomBytes(16).toString("hex");
   const targetMovePct = 0.5;
-  const commitmentHash = computeCommitmentHash({
-    windowId: params.windowId,
+  const commitmentHash = computeCanonicalCommitmentHash({
+    sellerId: "fakealpha",
+    ensName: cfg.ensName,
     pair: params.pair,
+    windowId: params.windowId,
+    windowStartMs: params.pastWindowStartMs,
+    windowEndMs: params.windowEndMs,
     direction: params.winningDirection,
     targetMovePct,
     salt,

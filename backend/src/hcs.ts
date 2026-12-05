@@ -14,6 +14,7 @@ import {
   type TransactionReceipt,
 } from "@hashgraph/sdk";
 import { fetchWithRetry, getDataDir, getHederaConfig } from "./config.js";
+import { dbGetState, dbSetState } from "./db.js";
 import type {
   CommitVerificationResult,
   Direction,
@@ -125,6 +126,8 @@ function getHcsStatePath(): string {
 }
 
 function readSavedTopicId(): string | undefined {
+  const dbState = dbGetState<Partial<HcsStateFile>>("hcs_state");
+  if (dbState?.topicId?.trim()) return dbState.topicId.trim();
   const statePath = getHcsStatePath();
   if (!fs.existsSync(statePath)) return undefined;
   const raw = fs.readFileSync(statePath, "utf8");
@@ -135,6 +138,7 @@ function readSavedTopicId(): string | undefined {
 function saveTopicState(state: HcsStateFile): void {
   fs.mkdirSync(getDataDir(), { recursive: true });
   fs.writeFileSync(getHcsStatePath(), JSON.stringify(state, null, 2), "utf8");
+  dbSetState("hcs_state", state);
 }
 
 interface SellerWalletFile {
@@ -235,7 +239,53 @@ export async function ensureHcsTopicId(): Promise<string> {
 }
 
 /**
- * Canonical SHA-256 commitment digest so neither sellers nor buyers can alter predictions post-commit.
+ * Canonical sorted-key JSON preimage for v2 prediction commitments (domain-separated).
+ */
+export function buildCanonicalCommitmentPreimage(params: {
+  sellerId: SellerId;
+  ensName: string;
+  pair: MarketPair;
+  windowId: string;
+  windowStartMs: number;
+  windowEndMs: number;
+  direction: Direction;
+  targetMovePct: number;
+  salt: string;
+}): string {
+  return JSON.stringify({
+    direction: params.direction,
+    ensName: params.ensName,
+    pair: params.pair,
+    salt: params.salt,
+    sellerId: params.sellerId,
+    targetMovePct: Number(params.targetMovePct.toFixed(4)),
+    version: "2",
+    windowEndMs: params.windowEndMs,
+    windowId: params.windowId,
+    windowStartMs: params.windowStartMs,
+  });
+}
+
+/**
+ * Computes canonical v2 SHA-256 commitment digest binding seller, market, window, and prediction.
+ */
+export function computeCanonicalCommitmentHash(params: {
+  sellerId: SellerId;
+  ensName: string;
+  pair: MarketPair;
+  windowId: string;
+  windowStartMs: number;
+  windowEndMs: number;
+  direction: Direction;
+  targetMovePct: number;
+  salt: string;
+}): string {
+  const canonical = buildCanonicalCommitmentPreimage(params);
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+/**
+ * Legacy v1 pipe-delimited SHA-256 digest (kept for verifying earlier Topic messages).
  */
 export function computeCommitmentHash(params: {
   windowId: string;
@@ -249,13 +299,21 @@ export function computeCommitmentHash(params: {
 }
 
 /**
+ * Converts Hedera Mirror Node timestamp ("1733245678.123456789") into exact integer nanoseconds.
+ */
+export function parseConsensusTimestampNs(consensusTimestamp: string): bigint {
+  const [secStr = "0", nanoStr = "0"] = consensusTimestamp.split(".");
+  const seconds = BigInt(secStr || "0");
+  const nanos = BigInt(nanoStr.padEnd(9, "0").slice(0, 9));
+  return seconds * 1_000_000_000n + nanos;
+}
+
+/**
  * Converts Hedera Mirror Node timestamp ("1733245678.123456789") into epoch milliseconds.
  */
 export function parseConsensusTimestampMs(consensusTimestamp: string): number {
-  const [secStr = "0", nanoStr = "0"] = consensusTimestamp.split(".");
-  const seconds = Number(secStr);
-  const nanos = Number(nanoStr.padEnd(9, "0").slice(0, 9));
-  return seconds * 1000 + Math.floor(nanos / 1_000_000);
+  const ns = parseConsensusTimestampNs(consensusTimestamp);
+  return Number(ns / 1_000_000n);
 }
 
 async function waitForMirrorSequence(
@@ -383,7 +441,7 @@ function parseMirrorMessageRow(row: RawMirrorTopicMessage): MirrorTopicMessage {
 
 export async function fetchMirrorTopicMessages(
   topicId: string,
-  options: { limit?: number; order?: "asc" | "desc" } = {}
+  options: { limit?: number; order?: "asc" | "desc"; maxPages?: number } = {}
 ): Promise<MirrorTopicMessage[]> {
   const params = new URLSearchParams();
   params.set("limit", String(options.limit ?? 100));
@@ -391,18 +449,34 @@ export async function fetchMirrorTopicMessages(
     params.set("order", options.order);
   }
 
-  const url = `${MIRROR_NODE_BASE}/topics/${encodeURIComponent(topicId)}/messages?${params.toString()}`;
-  const res = await fetchWithRetry(url, { headers: { accept: "application/json" } });
-  if (!res.ok) {
-    throw new Error(`Mirror Node HTTP ${res.status} fetching topic ${topicId}: ${await res.text()}`);
+  const maxPages = options.maxPages ?? 5;
+  let nextUrl: string | null =
+    `${MIRROR_NODE_BASE}/topics/${encodeURIComponent(topicId)}/messages?${params.toString()}`;
+  const allMessages: MirrorTopicMessage[] = [];
+
+  for (let page = 0; page < maxPages && nextUrl; page++) {
+    const res = await fetchWithRetry(nextUrl, { headers: { accept: "application/json" } });
+    if (!res.ok) {
+      throw new Error(`Mirror Node HTTP ${res.status} fetching topic ${topicId}: ${await res.text()}`);
+    }
+
+    const data = (await res.json()) as RawMirrorMessageResponse;
+    allMessages.push(...(data.messages ?? []).map(parseMirrorMessageRow));
+
+    const rawNext = data.links?.next;
+    nextUrl = rawNext
+      ? rawNext.startsWith("http")
+        ? rawNext
+        : `https://testnet.mirrornode.hedera.com${rawNext}`
+      : null;
   }
 
-  const data = (await res.json()) as RawMirrorMessageResponse;
-  return (data.messages ?? []).map(parseMirrorMessageRow);
+  return allMessages;
 }
 
 /**
- * Independently verifies a COMMIT + REVEAL pair fetched from Hedera Mirror Node.
+ * Independently verifies a COMMIT + REVEAL pair fetched from Hedera Mirror Node
+ * using exact integer nanosecond consensus timestamps and canonical v2 / legacy v1 SHA-256 digests.
  */
 export function verifyCommitAndReveal(
   commitMsg: MirrorTopicMessage,
@@ -412,7 +486,9 @@ export function verifyCommitAndReveal(
     throw new Error(`Message #${commitMsg.sequenceNumber} is not a COMMIT payload.`);
   }
   const commit = commitMsg.parsed;
-  const committedBeforeWindowStart = commitMsg.consensusMs < commit.windowStartMs;
+  const commitNs = parseConsensusTimestampNs(commitMsg.consensusTimestamp);
+  const windowStartNs = BigInt(Math.trunc(commit.windowStartMs)) * 1_000_000n;
+  const committedBeforeWindowStart = commitNs < windowStartNs;
 
   if (!revealMsg || !revealMsg.parsed || revealMsg.parsed.type !== "REVEAL") {
     return {
@@ -428,7 +504,18 @@ export function verifyCommitAndReveal(
   }
 
   const reveal = revealMsg.parsed;
-  const computedHash = computeCommitmentHash({
+  const canonicalV2Hash = computeCanonicalCommitmentHash({
+    sellerId: reveal.sellerId,
+    ensName: reveal.ensName,
+    pair: reveal.pair,
+    windowId: reveal.windowId,
+    windowStartMs: commit.windowStartMs,
+    windowEndMs: commit.windowEndMs,
+    direction: reveal.direction,
+    targetMovePct: reveal.targetMovePct,
+    salt: reveal.salt,
+  });
+  const legacyV1Hash = computeCommitmentHash({
     windowId: reveal.windowId,
     pair: reveal.pair,
     direction: reveal.direction,
@@ -436,7 +523,10 @@ export function verifyCommitAndReveal(
     salt: reveal.salt,
   });
 
-  const hashMatches = computedHash === commit.commitmentHash;
+  const matchedV2 = canonicalV2Hash === commit.commitmentHash;
+  const matchedV1 = legacyV1Hash === commit.commitmentHash;
+  const hashMatches = matchedV2 || matchedV1;
+  const computedHash = matchedV1 && !matchedV2 ? legacyV1Hash : canonicalV2Hash;
 
   if (!committedBeforeWindowStart) {
     return {
