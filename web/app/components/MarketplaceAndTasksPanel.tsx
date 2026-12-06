@@ -54,7 +54,7 @@ export default function MarketplaceAndTasksPanel({
   });
 
   return (
-    <section className="lg:col-span-5 flex flex-col rounded-2xl border border-slate-800/80 bg-[#0b101b]/90 p-5 backdrop-blur-md">
+    <section className="order-2 lg:order-1 lg:col-span-4 flex flex-col rounded-2xl border border-slate-800/80 bg-[#0b101b]/90 p-5 backdrop-blur-md">
       {/* Segmented Tab Switcher */}
       <div className="flex items-center justify-between border-b border-slate-800/80 pb-3.5">
         <div className="inline-flex rounded-xl border border-slate-800 bg-[#060912] p-1">
@@ -62,13 +62,13 @@ export default function MarketplaceAndTasksPanel({
             [
               {
                 id: "leaderboard" as const,
-                label: "Verified Sellers",
+                label: "Seller evidence",
                 count: sellers.length,
                 icon: Activity,
               },
               {
                 id: "tasks" as const,
-                label: "Agent Tasks Done",
+                label: "Decision history",
                 count: tasks.length,
                 icon: History,
               },
@@ -122,9 +122,6 @@ export default function MarketplaceAndTasksPanel({
             sellers.map((seller, idx) => {
               const status = seller.ens?.status ?? seller.status;
               const isPruned = status === "PRUNED" || seller.cheatCount > 0;
-              const verifiedPct = seller.ens?.verifiedWinRate ?? seller.verifiedWinRate;
-              const claimedPct = seller.ens?.claimedWinRate ?? seller.claimedWinRate;
-
               return (
                 <motion.div
                   key={seller.sellerId}
@@ -160,11 +157,16 @@ export default function MarketplaceAndTasksPanel({
                         </span>
                       </div>
                       <div className="mt-1 font-mono text-[11px] text-slate-400">
-                        {seller.wins}W / {seller.losses}L · {seller.hiddenLosses} hidden ·{" "}
+                        {seller.totalGraded} graded ({seller.wins}W / {seller.losses}L · {seller.hiddenLosses} unrevealed) ·{" "}
                         <span className={seller.cheatCount > 0 ? "font-semibold text-rose-400" : ""}>
                           {seller.cheatCount} cheats
                         </span>
                       </div>
+                      {isPruned && (
+                        <p className="mt-1 font-mono text-[10px] text-rose-300/90">
+                          Excluded by seller policy
+                        </p>
+                      )}
                     </div>
 
                     <div className="text-right">
@@ -173,43 +175,18 @@ export default function MarketplaceAndTasksPanel({
                           isPruned ? "text-rose-400" : "text-emerald-400"
                         }`}
                       >
-                        {verifiedPct}%
+                        {seller.totalGraded ? seller.verifiedWinRate + "%" : "No rounds"}
                       </div>
                       <div className="font-mono text-[10px] text-slate-500">
-                        claimed {claimedPct}%
+                        directional accuracy
                       </div>
                     </div>
                   </div>
 
-                  {/* Animated Claimed vs Verified Comparison Bars */}
-                  <div className="mt-3 space-y-1.5">
-                    <div className="flex items-center gap-2 text-[10px] font-mono text-slate-500">
-                      <span className="w-14 shrink-0">VERIFIED</span>
-                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
-                        <motion.div
-                          initial={{ width: 0 }}
-                          animate={{ width: `${Math.min(100, Math.max(2, verifiedPct))}%` }}
-                          transition={{ duration: 0.7, ease: "easeOut" }}
-                          className={`h-full rounded-full ${
-                            isPruned ? "bg-rose-500" : "bg-emerald-400"
-                          }`}
-                        />
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 text-[10px] font-mono text-slate-500">
-                      <span className="w-14 shrink-0">CLAIMED</span>
-                      <div className="h-1 flex-1 overflow-hidden rounded-full bg-slate-800/70">
-                        <div
-                          style={{ width: `${Math.min(100, claimedPct)}%` }}
-                          className="h-full rounded-full bg-slate-500/70"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
+                  <p className="mt-2 text-xs text-slate-400">Team-operated · {seller.sellerId === "random" ? "Random baseline" : seller.sellerId === "fakealpha" ? "Adversarial test" : "Momentum strategy"}</p>
                   <div className="mt-3 flex items-center justify-between border-t border-slate-800/70 pt-2.5 text-[11px]">
-                    <span className="text-slate-400 group-hover:text-slate-200 transition">
-                      Inspect HCS Receipts →
+                    <span className="text-sky-300/90 group-hover:text-sky-200 transition">
+                      Inspect Proof →
                     </span>
                     <div className="flex items-center gap-3 font-mono">
                       {seller.ens?.ensAppUrl && (
@@ -348,7 +325,7 @@ export default function MarketplaceAndTasksPanel({
                               onClick={() => onReplayTask(task)}
                               className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/20"
                             >
-                              <Play className="h-2.5 w-2.5" /> Run Again
+                              <Play className="h-2.5 w-2.5" /> Open record
                             </button>
                           </div>
 

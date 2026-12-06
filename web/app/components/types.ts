@@ -37,20 +37,30 @@ export interface EnsProfile {
   status: "ACTIVE" | "PRUNED";
   paymentPreference: string | null;
   erc8004Ref: string | null;
+  reputationSource?: string | null;
   ensAppUrl: string;
 }
 
 export interface GradedWindow {
   windowId: string;
   sellerId: string;
+  ensName?: string;
   pair: string;
   windowStartIso: string;
   windowEndIso: string;
+  windowStartMs?: number;
+  windowEndMs?: number;
   startPriceUsd: number | null;
   endPriceUsd: number | null;
   actualMovePct: number | null;
   actualDirection: string | null;
   predictedDirection: string | null;
+  targetMovePct?: number | null;
+  salt?: string | null;
+  commitmentHash?: string;
+  commitmentFormat?: "v1-pipe" | "v2-canonical-json";
+  commitConsensusTimestamp?: string | null;
+  priceSource?: string | null;
   verdict: string;
   reason: string;
   commitSequenceNumber: number;
@@ -77,6 +87,42 @@ export interface SellerRow {
   ens: EnsProfile | null;
 }
 
+export interface WalletBalancesSnapshot {
+  capturedAtIso: string;
+  baseSepolia?: {
+    address: string;
+    ethFormatted: string;
+    usdcFormatted: string;
+    wethFormatted: string;
+  };
+  hederaTestnet?: {
+    accountId: string;
+    hbarFormatted: string;
+    sauceFormatted: string;
+  };
+}
+
+export interface PolicyCheckItem {
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ExecutionReceiptDetails {
+  network: string;
+  venue: string;
+  routerAddressOrId: string;
+  signalDirection: "UP" | "DOWN";
+  pair: MarketPair;
+  tokenInSymbol: string;
+  tokenOutSymbol: string;
+  amountInFormatted: string;
+  expectedOutFormatted: string;
+  minOutEnforced?: string;
+  blockNumberOrTxId: string;
+  explorerUrl: string;
+}
+
 export interface MarketplaceState {
   ok: boolean;
   parentEns: string;
@@ -84,6 +130,7 @@ export interface MarketplaceState {
   hcsTopicId: string;
   hashScanTopicUrl: string;
   payToAccount: string;
+  wallets?: WalletBalancesSnapshot;
   sellers: SellerRow[];
 }
 
@@ -96,6 +143,7 @@ export interface BuyerStep {
 
 export interface AgentTaskRecord {
   taskId: string;
+  decisionId?: string;
   operation: AgentTaskOperation;
   prompt: string;
   createdAtIso: string;
@@ -116,6 +164,10 @@ export interface AgentTaskRecord {
   ensExplorerUrl?: string | null;
   hcsCommitTxUrl?: string | null;
   guardrailReason?: string;
+  walletSnapshotBefore?: WalletBalancesSnapshot;
+  walletSnapshotAfter?: WalletBalancesSnapshot;
+  policyChecks?: PolicyCheckItem[];
+  executionReceipt?: ExecutionReceiptDetails;
   humanApprovalParams?: {
     pair: MarketPair;
     tradeAmount: number;
