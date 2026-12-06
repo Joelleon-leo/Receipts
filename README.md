@@ -135,7 +135,7 @@ Receipts helps a signal buyer answer three questions before spending testnet fun
 The app uses the signing accounts shown in **Gateway accounts**. A reviewer uses those provisioned testnet balances through the app. For a self-hosted copy, the operator provisions the signing accounts and funds them on the backend.
 
 1. Open **DeFi agent**. Wait for balances and seller evidence to load. For ETH/USDC, the gateway needs Hedera Testnet HBAR for the signal and Base Sepolia ETH for gas. It also needs the input token for the forecast direction, such as USDC for an UP trade or WETH or native ETH for a DOWN trade.
-2. Set **Market** to **ETH/USDC**, **Trade budget (USDC)** to **1**, **Minimum directional accuracy (%)** to **65**, and **Require approval above (USDC)** to **2**. The budget is a ceiling. The executed size can be smaller.
+2. The ETH/USDC testnet rehearsal starts with a **0.1 USDC** budget, a **40%** minimum directional accuracy, and manual approval for budgets above **2 USDC**. The 40% floor is a demo policy for the small live evidence sample. Adjust the policy in the form. The agent still requires scored calls for that market, ENS and HCS parity, and a seller without integrity flags.
 3. The **Ask the agent** field starts with a trade prompt for the selected market. Leave it in place and click **Send mandate** once, or edit the prompt before submitting. **Reset to trade prompt** restores the default. The default asks the buyer to rank eligible sellers by verified accuracy in that market. A larger scored sample breaks an accuracy tie.
 
    > Find an eligible ETH/USDC seller using its verified forecast history. Buy one signal for up to 0.05 HBAR and follow it with one Base Sepolia Uniswap swap within my 1 USDC-equivalent budget. Show the decision and transaction links.
@@ -152,7 +152,7 @@ For **HBAR/SAUCE**, select that market, write **HBAR/SAUCE** in the mandate, and
 
 ### Rehearse before judging
 
-- **Collect a forecast round** publishes commitments for the selected market, waits for the price window, reveals the forecasts, grades the result, and syncs ENS. This uses real testnet transactions. Allow several minutes. A scored round can be a win or loss, and a flat or ungradable round can leave a seller unscored.
+- **Collect a forecast round** publishes commitments for the selected market, waits for the price window, reveals the forecasts, grades the result, and syncs ENS. This uses real testnet transactions. Allow several minutes. New HBAR/SAUCE rounds use read-only SaucerSwap mainnet quotes over a three-minute window. Swaps remain on testnet. Earlier flat or ungradable rounds keep their original verdicts and do not count toward directional accuracy.
 - **Audit providers** compares published ENS reputation with the gateway's HCS grades. Run it after collecting rounds and check the market-specific score in **Providers**.
 - **Run backdating test** intentionally publishes a late FakeAlpha commitment, lets the grader flag it, and updates its ENS status. Use it when demonstrating the adversarial check. It writes testnet evidence and does not improve a seller's score.
 - It is appropriate to collect and audit genuine rounds before judges arrive. Pre-running these checks builds a history and tests the refusal path. Fresh mandates use current evidence. Keep the integrity policy in place and confirm a seller actually qualifies at the intended threshold before rehearsing a paid run.

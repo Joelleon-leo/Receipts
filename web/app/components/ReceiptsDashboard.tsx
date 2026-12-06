@@ -65,8 +65,8 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL, pair, onPairCh
   const [error, setError] = useState<string | null>(null);
   const [policy, setPolicy] = useState<Omit<ChatPolicyContext, "pair">>({
     venuePreference: "AUTO",
-    minVerifiedWinRate: 65,
-    tradeAmount: 1,
+    minVerifiedWinRate: 40,
+    tradeAmount: 0.1,
     humanApprovalThreshold: 2,
     maxTradeCap: 5,
   });
@@ -324,7 +324,7 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL, pair, onPairCh
           <label>Trade budget ({unit})<input type="number" min="0.01" max={policy.maxTradeCap} step="0.01" required disabled={busy} value={policy.tradeAmount || ""} onChange={e=>setPolicy({...policy,tradeAmount:Number(e.target.value)})}/></label>
           <label>Minimum directional accuracy (%)<input type="number" min="0" max="100" required disabled={busy} value={policy.minVerifiedWinRate} onChange={e=>setPolicy({...policy,minVerifiedWinRate:Number(e.target.value)})}/></label>
           <label>Require approval above ({unit})<input type="number" min="0" max={policy.maxTradeCap} step="0.01" required disabled={busy} value={policy.humanApprovalThreshold} onChange={e=>setPolicy({...policy,humanApprovalThreshold:Number(e.target.value)})}/></label>
-          <p>Signal purchase limit: 0.05 HBAR. Trade cap: {policy.maxTradeCap} {unit}.</p>
+          <p>Testnet demo defaults to a 40% minimum and a 0.1 {unit} budget. Signal purchase limit: 0.05 HBAR.</p>
           <button disabled={busy || !!error || !prompt.trim()}>Send mandate <ArrowRight size={16}/></button>
         </form></section>
       <section className="desk-block"><div className="desk-heading"><div><Fingerprint/><h2>Gateway accounts</h2></div></div><div className="desk-form"><label>Hedera Testnet</label><p>{market?.wallets?.hederaTestnet?.accountId ?? (loading ? "Loading…" : "Unavailable")}<br/>{market?.wallets?.hederaTestnet && market.wallets.hederaTestnet.hbarFormatted+" HBAR"}</p><label>Base Sepolia</label><p>{market?.wallets?.baseSepolia?.address ?? (loading ? "Loading…" : "Unavailable")}<br/>{market?.wallets?.baseSepolia && market.wallets.baseSepolia.usdcFormatted+" USDC"}</p>
