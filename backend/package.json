@@ -9,11 +9,7 @@
     "build": "tsc",
     "start": "node dist/x402Server.js",
     "dev": "tsx src/x402Server.ts",
-    "test:hcs": "tsx src/test-hcs.ts",
-    "test:x402": "tsx src/test-x402.ts",
-    "test:grader": "tsx src/test-grader.ts",
-    "test:ens": "tsx src/test-ens.ts",
-    "test:buyer": "tsx src/test-buyer.ts",
+    "sync:ens": "tsx src/sync-ens.ts",
     "seed:clean": "tsx src/seed-clean-rounds.ts",
     "verify:round": "tsx src/verify-round.ts"
   },

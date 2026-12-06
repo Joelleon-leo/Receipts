@@ -7,7 +7,7 @@ import { gradeAllFromMirrorNode } from "./grader.js";
 import { ensureHcsTopicId } from "./hcs.js";
 
 async function main(): Promise<void> {
-  console.log("=== Feature 4 Real Test: ENSv2 Subtree & Live Score/Prune Records (Sepolia) ===");
+  console.log("=== Configure and sync seller ENS records on Sepolia ===");
 
   // 1. Deploy/attach ENSv2 subregistry on receipts-agent.eth & create agent subnames if needed
   console.log("\n[1/3] Ensuring ENSv2 subregistry & agent subnames on Ethereum Sepolia...");
@@ -51,10 +51,10 @@ async function main(): Promise<void> {
     throw new Error(`ENS profile incomplete for ${missingEndpoint.ensName}`);
   }
 
-  console.log("\n✅ Feature 4 PASSED: Real ENSv2 subnames & ENSIP-26/31 records written and resolved on Sepolia!");
+  console.log("\nSeller ENS records synced and verified.");
 }
 
 main().catch((err) => {
-  console.error("\n❌ Test failed:", err instanceof Error ? err.message : err);
+  console.error("\nENS sync failed:", err instanceof Error ? err.message : err);
   process.exit(1);
 });
