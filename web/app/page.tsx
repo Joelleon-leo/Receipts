@@ -1,5 +1,5 @@
-import ReceiptsDashboard from "./components/ReceiptsDashboard";
+import ResearchDesk from "./components/ResearchDesk";
 
 export default function Home() {
-  return <ReceiptsDashboard />;
+  return <ResearchDesk />;
 }

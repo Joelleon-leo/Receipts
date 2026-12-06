@@ -1,17 +1,8 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { motion } from "framer-motion";
-import {
-  AlertTriangle,
-  ExternalLink,
-  RefreshCw,
-  ShieldCheck,
-} from "lucide-react";
-import AgentChatWorkspace from "./AgentChatWorkspace";
-import AuditDrawer from "./AuditDrawer";
-import MarketplaceAndTasksPanel from "./MarketplaceAndTasksPanel";
-import ProtocolPipeline from "./ProtocolPipeline";
+import { ArrowRight, Fingerprint, LockKeyhole, ReceiptText } from "lucide-react";
+import SwapExecutionReceipt from "./SwapExecutionReceipt";
 import type {
   AgentTaskOperation,
   AgentTaskRecord,
@@ -20,27 +11,16 @@ import type {
   ChatPolicyContext,
   ChatTurn,
   MarketplaceState,
-  SellerRow,
 } from "./types";
 
-const BACKEND_URL =
-  process.env.NEXT_PUBLIC_BACKEND_URL?.replace(/\/+$/, "") || "http://localhost:3001";
-
-const WELCOME_TURN: ChatTurn = {
-  id: "welcome-turn",
-  role: "assistant",
-  timestampIso: new Date().toISOString(),
-  content:
-    "Connected to Receipts verifiable rails. Pick a Suggested Operation below or ask me to audit Sepolia ENSv2 records, trap FakeAlpha on Hedera HCS, or pay via Blocky402 x402 and execute guarded swaps on SaucerSwap & Uniswap.",
-};
-
-async function fetchDashboardSnapshot(): Promise<{
+async function fetchDashboardSnapshot(BACKEND_URL: string): Promise<{
   market: MarketplaceState;
   tasks: AgentTaskRecord[];
 }> {
+  const signal = AbortSignal.timeout(20_000);
   const [mktRes, tasksRes] = await Promise.all([
-    fetch(`${BACKEND_URL}/api/marketplace`, { cache: "no-store" }),
-    fetch(`${BACKEND_URL}/api/tasks`, { cache: "no-store" }),
+    fetch(`${BACKEND_URL}/api/marketplace`, { cache: "no-store", signal }),
+    fetch(`${BACKEND_URL}/api/tasks`, { cache: "no-store", signal }),
   ]);
 
   const mktData = (await mktRes.json()) as MarketplaceState & { error?: string };
@@ -58,14 +38,22 @@ async function fetchDashboardSnapshot(): Promise<{
   };
 }
 
-export default function ReceiptsDashboard() {
+function snapshotError(error: unknown, gateway: string) {
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return "The gateway did not return balances and seller evidence within 20 seconds. Check the backend terminal for network errors, then retry.";
+  }
+  if (error instanceof TypeError) {
+    return `Cannot reach the gateway at ${gateway}. Check that the backend is running, then retry.`;
+  }
+  return error instanceof Error ? error.message : "Failed to load gateway data.";
+}
+
+export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: string }) {
   const [market, setMarket] = useState<MarketplaceState | null>(null);
   const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedAuditSeller, setSelectedAuditSeller] = useState<SellerRow | null>(null);
-
   const [policy, setPolicy] = useState<ChatPolicyContext>({
     pair: "HBAR/SAUCE",
     venuePreference: "AUTO",
@@ -75,7 +63,7 @@ export default function ReceiptsDashboard() {
     maxTradeCap: 5,
   });
 
-  const [turns, setTurns] = useState<ChatTurn[]>([WELCOME_TURN]);
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [pipelineSteps, setPipelineSteps] = useState<BuyerStep[]>([]);
   const [pipelineStatus, setPipelineStatus] = useState<AgentTaskStatus | undefined>(
@@ -85,21 +73,21 @@ export default function ReceiptsDashboard() {
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      const snap = await fetchDashboardSnapshot();
+      const snap = await fetchDashboardSnapshot(BACKEND_URL);
       setError(null);
       setMarket(snap.market);
       setTasks(snap.tasks);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach Receipts backend");
+      setError(snapshotError(err, BACKEND_URL));
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [BACKEND_URL]);
 
   useEffect(() => {
     let active = true;
-    fetchDashboardSnapshot()
+    fetchDashboardSnapshot(BACKEND_URL)
       .then((snap) => {
         if (!active) return;
         setError(null);
@@ -108,7 +96,7 @@ export default function ReceiptsDashboard() {
       })
       .catch((err) => {
         if (!active) return;
-        setError(err instanceof Error ? err.message : "Failed to reach Receipts backend");
+        setError(snapshotError(err, BACKEND_URL));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -116,7 +104,7 @@ export default function ReceiptsDashboard() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [BACKEND_URL]);
 
   const dispatchCommand = useCallback(
     async (params: {
@@ -156,6 +144,7 @@ export default function ReceiptsDashboard() {
       try {
         const res = await fetch(`${BACKEND_URL}/api/agent/chat/stream`, {
           method: "POST",
+          redirect: "error",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message: params.message,
@@ -165,7 +154,8 @@ export default function ReceiptsDashboard() {
         });
 
         if (!res.ok || !res.body) {
-          throw new Error(`Agent stream HTTP ${res.status}`);
+          const detail = await res.json().catch(() => null) as { error?: string } | null;
+          throw new Error(detail?.error || `Agent stream HTTP ${res.status}`);
         }
 
         const reader = res.body.getReader();
@@ -233,7 +223,7 @@ export default function ReceiptsDashboard() {
           setPipelineStatus(finalTask.status);
           setPipelineSteps(finalTask.steps.length > 0 ? finalTask.steps : liveSteps);
         } else {
-          setPipelineStatus("COMPLETED");
+          throw new Error("Gateway stream ended before a decision receipt arrived. Inspect decision history before retrying.");
         }
 
         setTurns((prev) =>
@@ -265,7 +255,7 @@ export default function ReceiptsDashboard() {
         setIsRunning(false);
       }
     },
-    [isRunning, policy, refreshAll]
+    [isRunning, policy, refreshAll, BACKEND_URL]
   );
 
   const handleApproveTask = useCallback(
@@ -303,132 +293,35 @@ export default function ReceiptsDashboard() {
     ]);
   }, []);
 
-  const handleReplayTask = useCallback(
-    (task: AgentTaskRecord) => {
-      void dispatchCommand({
-        message: task.prompt,
-        actionHint: task.operation,
-        contextOverrides: {
-          ...(task.pair ? { pair: task.pair } : {}),
-          ...(task.tradeAmount ? { tradeAmount: task.tradeAmount } : {}),
-          ...(task.venuePreference ? { venuePreference: task.venuePreference } : {}),
-          humanApproved: true,
-        },
-      });
-    },
-    [dispatchCommand]
-  );
-
-  return (
-    <div className="relative min-h-screen bg-tech-grid text-slate-100">
-      <div className="mx-auto max-w-[1440px] px-4 py-5 sm:px-6 lg:px-8 space-y-4">
-        {/* Top Command Header */}
-        <motion.header
-          initial={{ opacity: 0, y: -8 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="flex flex-col gap-3 rounded-2xl border border-slate-800/80 bg-[#0b101b]/90 px-5 py-4 backdrop-blur-md lg:flex-row lg:items-center lg:justify-between"
-        >
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/15 shadow-[0_0_25px_rgba(16,185,129,0.2)]">
-              <ShieldCheck className="h-5 w-5 text-emerald-400" />
-            </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-lg font-bold tracking-tight text-white sm:text-xl">
-                  Receipts
-                </h1>
-                <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                  Verifiable Agentic Markets
-                </span>
-                <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                  Live Testnets
-                </span>
-              </div>
-              <p className="mt-0.5 text-xs text-slate-400">
-                Pre-committed Hedera HCS predictions · Uniswap oracle grading · Sepolia ENSv2 pruning · Blocky402 x402 · Guarded SaucerSwap &amp; Uniswap execution
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {market && (
-              <>
-                <a
-                  href={market.hashScanTopicUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-purple-500/35 bg-purple-500/10 px-3 py-1.5 font-mono text-[11px] text-purple-200 transition hover:border-purple-400/70"
-                >
-                  <span>HCS {market.hcsTopicId}</span>
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-                <a
-                  href={market.parentEnsUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 font-mono text-[11px] text-sky-200 transition hover:border-sky-400/70"
-                >
-                  <span>{market.parentEns}</span>
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-              </>
-            )}
-            <button
-              onClick={() => void refreshAll()}
-              disabled={refreshing}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:text-white disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              <span>Sync</span>
-            </button>
-          </div>
-        </motion.header>
-
-        {/* Backend Alert Banner */}
-        {error && (
-          <div className="flex items-center gap-3 rounded-xl border border-rose-500/40 bg-rose-950/35 px-4 py-3 text-xs text-rose-200">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-            <span>
-              Backend connection error: <strong>{error}</strong> — verify{" "}
-              <code className="font-mono text-rose-100">{BACKEND_URL}</code> is running.
-            </span>
-          </div>
-        )}
-
-        {/* Animated Live 6-Stage Pipeline Bar */}
-        <ProtocolPipeline
-          steps={pipelineSteps}
-          isRunning={isRunning}
-          status={pipelineStatus}
-        />
-
-        {/* Split Control Room: Verified ENSv2 Sellers + Tasks History (5 cols) | Conversational Buyer Agent (7 cols) */}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          <MarketplaceAndTasksPanel
-            sellers={market?.sellers ?? []}
-            tasks={tasks}
-            loading={loading}
-            onInspectSeller={setSelectedAuditSeller}
-            onReplayTask={handleReplayTask}
-          />
-
-          <AgentChatWorkspace
-            turns={turns}
-            isRunning={isRunning}
-            policy={policy}
-            onChangePolicy={setPolicy}
-            onDispatchCommand={dispatchCommand}
-            onApproveTask={handleApproveTask}
-            onRejectApproval={handleRejectApproval}
-          />
-        </div>
-      </div>
-
-      {/* Cryptographic HCS Receipt Drawer */}
-      <AuditDrawer
-        seller={selectedAuditSeller}
-        onClose={() => setSelectedAuditSeller(null)}
-      />
+  const latest = turns.at(-1);
+  const task = latest?.task;
+  const unit = policy.pair === "ETH/USDC" ? "USDC" : "HBAR";
+  const busy = isRunning || loading || refreshing;
+  const [prompt, setPrompt] = useState("");
+  return <div className="desk-content">
+    <div className="desk-page-title"><div className="desk-overline"><span/> Testnet operator</div><h1>DeFi agent<em>.</em></h1><p>Set the research and trade limits for this gateway’s signing accounts.</p></div>
+    {(loading || refreshing) && <p role="status" className="desk-notice">Loading gateway balances and seller evidence…</p>}
+    {error && <p role="alert" className="desk-notice">{error} <button onClick={refreshAll} disabled={refreshing}>Retry</button></p>}
+    <div className="desk-settings">
+      <section className="desk-block"><div className="desk-heading"><div><LockKeyhole/><h2>Spending policy</h2></div></div>
+        <form className="desk-form" onSubmit={e=>{e.preventDefault();void dispatchCommand({message:prompt.trim()});}}>
+          <label>Ask the agent<textarea required maxLength={1500} rows={3} disabled={busy} value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder="Find an eligible HBAR/SAUCE seller and use my existing balance to buy the forecast winner." className="mt-2 block w-full rounded border border-stone-300 bg-white p-3"/></label>
+          <label>Market<select disabled={busy} value={policy.pair} onChange={e=>setPolicy({...policy,pair:e.target.value as ChatPolicyContext["pair"]})}><option>HBAR/SAUCE</option><option>ETH/USDC</option></select></label>
+          <label>Trade budget ({unit})<input type="number" min="0.01" max={policy.maxTradeCap} step="0.01" required disabled={busy} value={policy.tradeAmount || ""} onChange={e=>setPolicy({...policy,tradeAmount:Number(e.target.value)})}/></label>
+          <label>Minimum directional accuracy (%)<input type="number" min="0" max="100" required disabled={busy} value={policy.minVerifiedWinRate} onChange={e=>setPolicy({...policy,minVerifiedWinRate:Number(e.target.value)})}/></label>
+          <label>Require approval above ({unit})<input type="number" min="0" max={policy.maxTradeCap} step="0.01" required disabled={busy} value={policy.humanApprovalThreshold} onChange={e=>setPolicy({...policy,humanApprovalThreshold:Number(e.target.value)})}/></label>
+          <p>Signal purchase limit: 0.05 HBAR. Trade cap: {policy.maxTradeCap} {unit}.</p>
+          <button disabled={busy || !!error || !prompt.trim()}>Send mandate <ArrowRight size={16}/></button>
+        </form></section>
+      <section className="desk-block"><div className="desk-heading"><div><Fingerprint/><h2>Gateway accounts</h2></div></div><div className="desk-form"><label>Hedera Testnet</label><p>{market?.wallets?.hederaTestnet?.accountId ?? (loading ? "Loading…" : "Unavailable")}<br/>{market?.wallets?.hederaTestnet && market.wallets.hederaTestnet.hbarFormatted+" HBAR"}</p><label>Base Sepolia</label><p>{market?.wallets?.baseSepolia?.address ?? (loading ? "Loading…" : "Unavailable")}<br/>{market?.wallets?.baseSepolia && market.wallets.baseSepolia.usdcFormatted+" USDC"}</p>
+        <button disabled={busy || !!error} onClick={()=>void dispatchCommand({message:"Run a graded round for this mandate.",actionHint:"RUN_GRADED_ROUND"})}>Collect a forecast round</button>
+        <details><summary>Protocol tools</summary><button disabled={busy} onClick={()=>void dispatchCommand({message:"Audit published seller evidence.",actionHint:"AUDIT_MARKETPLACE"})}>Audit providers</button><button disabled={busy} onClick={()=>void dispatchCommand({message:"Run the adversarial backdating test.",actionHint:"SIMULATE_CHEATER"})}>Run backdating test</button></details></div></section>
     </div>
-  );
+    <section className="desk-block"><div className="desk-heading"><div><ReceiptText/><h2>Decision receipt</h2></div></div>
+      <div className="desk-form" aria-live="polite"><strong>{pipelineStatus?.replaceAll("_"," ") || "Awaiting a mandate"}</strong>
+      {latest && <p>{latest.content}</p>}{latest && task?.status==="NEEDS_HUMAN_APPROVAL" && task.humanApprovalParams && <><button disabled={busy} onClick={()=>handleApproveTask(task)}>Authorize research and trade</button><button disabled={busy} onClick={()=>handleRejectApproval(latest.id)}>Decline</button></>}
+      {task && <SwapExecutionReceipt task={task}/>}
+      {pipelineSteps.map((step,i)=><p key={i}>{step.detail} {step.txUrl && <a href={step.txUrl} target="_blank" rel="noreferrer">View evidence ↗</a>}</p>)}</div></section>
+    <section className="desk-block"><div className="desk-heading"><h2>Previous decisions</h2></div>{tasks.map(t=><details className="desk-event" key={t.taskId}><summary>{t.operation.replaceAll("_"," ")} · {new Date(t.updatedAtIso).toLocaleString()}</summary><p>{t.summary}</p><SwapExecutionReceipt task={t}/></details>)}</section>
+  </div>;
 }

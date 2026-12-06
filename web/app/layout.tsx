@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Receipts — Verifiable AI Signal Marketplace & DeFi Agent",
+  title: "Receipts | Signal research desk",
   description:
-    "Cryptographically pre-committed trading signals on Hedera HCS, paid via Blocky402 x402, discovered on ENSv2, graded by Uniswap, and executed by a Groq DeFi agent.",
+    "Evaluate signal providers, inspect verifiable forecasts, and manage your research workspace.",
 };
 
 export default function RootLayout({
