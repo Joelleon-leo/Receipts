@@ -136,7 +136,7 @@ The app uses the signing accounts shown in **Gateway accounts**. A reviewer uses
 
 1. Open **DeFi agent**. Wait for balances and seller evidence to load. For ETH/USDC, the gateway needs Hedera Testnet HBAR for the signal and Base Sepolia ETH for gas. It also needs the input token for the forecast direction, such as USDC for an UP trade or WETH or native ETH for a DOWN trade.
 2. Set **Market** to **ETH/USDC**, **Trade budget (USDC)** to **1**, **Minimum directional accuracy (%)** to **65**, and **Require approval above (USDC)** to **2**. The budget is a ceiling. The executed size can be smaller.
-3. Paste this into **Ask the agent** and click **Send mandate** once.
+3. The **Ask the agent** field starts with a trade prompt for the selected market. Leave it in place and click **Send mandate** once, or edit the prompt before submitting. **Reset to trade prompt** restores the default. The default asks the buyer to rank eligible sellers by verified accuracy in that market. A larger scored sample breaks an accuracy tie.
 
    > Find an eligible ETH/USDC seller using its verified forecast history. Buy one signal for up to 0.05 HBAR and follow it with one Base Sepolia Uniswap swap within my 1 USDC-equivalent budget. Show the decision and transaction links.
 

@@ -48,6 +48,11 @@ function snapshotError(error: unknown, gateway: string) {
   return error instanceof Error ? error.message : "Failed to load gateway data.";
 }
 
+function defaultTradePrompt(pair: ChatPolicyContext["pair"]) {
+  const venue = pair === "ETH/USDC" ? "Uniswap on Base Sepolia" : "SaucerSwap on Hedera Testnet";
+  return `Find the highest-scoring eligible ${pair} seller using verified forecasts. Pay up to 0.05 HBAR for one signal, then follow its direction with one testnet swap on ${venue} within my spending policy. Show the payment and swap receipts, or explain why the trade stopped.`;
+}
+
 export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: string }) {
   const [market, setMarket] = useState<MarketplaceState | null>(null);
   const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
@@ -55,7 +60,7 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: s
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [policy, setPolicy] = useState<ChatPolicyContext>({
-    pair: "HBAR/SAUCE",
+    pair: "ETH/USDC",
     venuePreference: "AUTO",
     minVerifiedWinRate: 65,
     tradeAmount: 1,
@@ -297,15 +302,20 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: s
   const task = latest?.task;
   const unit = policy.pair === "ETH/USDC" ? "USDC" : "HBAR";
   const busy = isRunning || loading || refreshing;
-  const [prompt, setPrompt] = useState("");
+  const [customPrompt, setCustomPrompt] = useState<string | null>(null);
+  const prompt = customPrompt ?? defaultTradePrompt(policy.pair);
   return <div className="desk-content">
     <div className="desk-page-title"><div className="desk-overline"><span/> Testnet operator</div><h1>DeFi agent<em>.</em></h1><p>Set the research and trade limits for this gateway’s signing accounts.</p></div>
     {(loading || refreshing) && <p role="status" className="desk-notice">Loading gateway balances and seller evidence…</p>}
     {error && <p role="alert" className="desk-notice">{error} <button onClick={refreshAll} disabled={refreshing}>Retry</button></p>}
     <div className="desk-settings">
       <section className="desk-block"><div className="desk-heading"><div><LockKeyhole/><h2>Spending policy</h2></div></div>
-        <form className="desk-form" onSubmit={e=>{e.preventDefault();void dispatchCommand({message:prompt.trim()});}}>
-          <label>Ask the agent<textarea required maxLength={1500} rows={3} disabled={busy} value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder="Find an eligible HBAR/SAUCE seller and use my existing balance to buy the forecast winner." className="mt-2 block w-full rounded border border-stone-300 bg-white p-3"/></label>
+        <form className="desk-form" onSubmit={e=>{e.preventDefault();void dispatchCommand({
+          message:prompt.trim(),
+          ...(customPrompt === null ? {actionHint:"BUYER_TRADE"} : {}),
+        });}}>
+          <label>Ask the agent<textarea required maxLength={1500} rows={4} disabled={busy} value={prompt} onChange={e=>setCustomPrompt(e.target.value)} className="mt-2 block w-full rounded border border-stone-300 bg-white p-3"/></label>
+          {customPrompt !== null && <button type="button" disabled={busy} onClick={()=>setCustomPrompt(null)}>Reset to trade prompt</button>}
           <label>Market<select disabled={busy} value={policy.pair} onChange={e=>setPolicy({...policy,pair:e.target.value as ChatPolicyContext["pair"]})}><option>HBAR/SAUCE</option><option>ETH/USDC</option></select></label>
           <label>Trade budget ({unit})<input type="number" min="0.01" max={policy.maxTradeCap} step="0.01" required disabled={busy} value={policy.tradeAmount || ""} onChange={e=>setPolicy({...policy,tradeAmount:Number(e.target.value)})}/></label>
           <label>Minimum directional accuracy (%)<input type="number" min="0" max="100" required disabled={busy} value={policy.minVerifiedWinRate} onChange={e=>setPolicy({...policy,minVerifiedWinRate:Number(e.target.value)})}/></label>
