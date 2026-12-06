@@ -402,8 +402,12 @@ export async function executeAgentChatCommand(
         );
       }
 
-      const mom = summaries.find((s) => s.sellerId === "momentum");
-      const fullReply = `Live graded round ${windowId} finished: ${pair} ${endSnap.startPriceUsd.toFixed(4)} -> ${(endSnap.endPriceUsd ?? endSnap.startPriceUsd).toFixed(4)}. Momentum is ${mom?.totalGraded ? mom.verifiedWinRate + "%" : "unscored"}.`;
+      const verdicts = summaries.filter(s => s.sellerId !== "fakealpha").map(s => {
+        const round = s.history.find(row => row.windowId === windowId);
+        const verdict = round?.verdict === "NEUTRAL" ? "flat" : round?.verdict.toLowerCase().replaceAll("_", " ") ?? "awaiting evidence";
+        return `${s.displayName}: ${verdict}`;
+      });
+      const fullReply = `Live ${pair} round ${windowId} finished using ${endSnap.priceSource}: ${endSnap.startPriceUsd} → ${endSnap.endPriceUsd ?? endSnap.startPriceUsd}. ${verdicts.join(". ")}.`;
       const doneTask = upsertStoredTask({
         ...baseTask,
         status: "COMPLETED",
