@@ -618,7 +618,8 @@ export async function startX402Server(port = Number(process.env.PORT || 3001)): 
 }> {
   const app = await createX402App();
   return new Promise((resolve, reject) => {
-    const host = process.env.RECEIPTS_BIND_HOST || "127.0.0.1";
+    const host = process.env.RECEIPTS_BIND_HOST?.trim() ||
+      (process.env.RENDER === "true" ? "0.0.0.0" : "127.0.0.1");
     const server = app.listen(port, host, (error?: Error) => {
       if (error) {
         if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
@@ -650,9 +651,11 @@ if (isDirectEntry) {
     console.error(`[gateway] Fatal ${origin}:`, error);
   });
   startX402Server()
-    .then(({ server, port, baseUrl }) => {
+    .then(({ server, port }) => {
       server.once("close", () => console.warn(`[gateway] HTTP listener closed on port ${port}.`));
-      console.log(`🚀 Receipts Backend + x402 Server listening at ${baseUrl} (port ${port})`);
+      const address = server.address();
+      const host = address && typeof address === "object" ? address.address : address;
+      console.log(`🚀 Receipts Backend + x402 Server listening on ${host} (port ${port})`);
       console.log(`   Protected x402 routes: GET /api/signal/momentum | /random | /fakealpha`);
       console.log(`   Dashboard APIs: GET /api/marketplace | POST /api/buyer/run | POST /api/cheater/simulate`);
     })

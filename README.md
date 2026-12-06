@@ -230,7 +230,7 @@ Open `http://localhost:3000`.
    - Build Command: `npm install && npm run build`
    - Start Command: `npm start`
    - Environment Variables: copy variables from `.env`, plus set `HEDERA_TOPIC_ID=0.0.11724024`, `X402_PAY_TO_ACCOUNT=0.0.11716156`, and `PUBLIC_BACKEND_URL=https://<your-backend-domain>`.
-   - Set `RECEIPTS_BIND_HOST=0.0.0.0` and `RECEIPTS_WEB_ORIGIN` to the exact HTTPS origin of the judge-facing frontend.
+   - Render supplies `PORT` and the backend binds to `0.0.0.0` automatically on Render. Remove any loopback `RECEIPTS_BIND_HOST` override. Set `RECEIPTS_WEB_ORIGIN` to the exact HTTPS origin of the judge-facing frontend.
    - Use a dedicated funded testnet signing account and restrict gateway access to the intended reviewers through your hosting proxy or private network.
    - Sync ENSv2 `ai.endpoint` text records to your live `PUBLIC_BACKEND_URL` by setting `PUBLIC_BACKEND_URL` to your gateway URL and running `npm run sync:ens` from `backend/`.
 2. **Deploy `web/` to Vercel:**
@@ -251,4 +251,4 @@ Open `GET /api/benchmarks` for the captured quotes and timestamps. From the back
 
 Open **DeFi agent** from the sidebar. It uses the gateway configured by `NEXT_PUBLIC_BACKEND_URL`, with `http://localhost:3001` as the default. The displayed testnet accounts belong to that gateway.
 
-The backend listens on `127.0.0.1` by default. For a remote installation, configure `RECEIPTS_BIND_HOST` and the frontend's exact `RECEIPTS_WEB_ORIGIN`. A remote signing gateway needs a private network or access controls at its proxy because the application has no sign-in screen. Keep signing keys on the backend.
+The backend listens on `127.0.0.1` by default outside Render. For a remote installation on another host, configure `RECEIPTS_BIND_HOST`. Set the frontend's exact `RECEIPTS_WEB_ORIGIN` for any remote installation. A remote signing gateway needs a private network or access controls at its proxy because the application has no sign-in screen. Keep signing keys on the backend.
