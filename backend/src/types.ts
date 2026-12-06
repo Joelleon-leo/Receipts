@@ -47,6 +47,8 @@ export interface HcsRevealPayload {
 export interface HcsAgentDecisionPayload {
   type: "AGENT_DECISION";
   version: 1;
+  stage?: "INTENT" | "RESULT";
+  decisionId?: string;
   buyerEns: string;
   selectedSeller: string | null;
   rejectedSellers: Array<{ ensName: string; reason: string }>;
@@ -109,7 +111,7 @@ export interface UniswapQuoteResult {
   amountOutRaw: string;
   ethPriceUsd: number;
   routing: string;
-  priceImpactPct: number;
+  priceImpactPct: number | null;
   permitData: {
     domain: Record<string, unknown>;
     types: Record<string, Array<{ name: string; type: string }>>;
@@ -139,6 +141,8 @@ export interface UniswapSwapResult {
 export type WindowVerdict =
   | "WIN"
   | "LOSS"
+  | "UNGRADABLE"
+  | "NEUTRAL"
   | "AUTO_LOSS_NO_REVEAL"
   | "CHEATER_BACKDATED"
   | "CHEATER_TAMPERED"
@@ -149,6 +153,8 @@ export interface WindowPriceSnapshot {
   pair: MarketPair;
   windowStartMs: number;
   windowEndMs: number;
+  startCapturedAtIso?: string;
+  endCapturedAtIso?: string;
   startPriceUsd: number;
   endPriceUsd?: number;
   priceSource: string;
@@ -161,11 +167,19 @@ export interface GradedWindowRecord {
   pair: MarketPair;
   windowStartIso: string;
   windowEndIso: string;
+  windowStartMs?: number;
+  windowEndMs?: number;
   startPriceUsd: number | null;
   endPriceUsd: number | null;
   actualMovePct: number | null;
   actualDirection: Direction | "FLAT" | null;
   predictedDirection: Direction | null;
+  targetMovePct?: number | null;
+  salt?: string | null;
+  commitmentHash?: string;
+  commitmentFormat?: "v1-pipe" | "v2-canonical-json";
+  commitConsensusTimestamp?: string | null;
+  priceSource?: string | null;
   verdict: WindowVerdict;
   reason: string;
   commitSequenceNumber: number;
@@ -216,8 +230,45 @@ export type AgentTaskStatus =
   | "COMPLETED"
   | "FAILED";
 
+export interface WalletBalancesSnapshot {
+  capturedAtIso: string;
+  baseSepolia?: {
+    address: string;
+    ethFormatted: string;
+    usdcFormatted: string;
+    wethFormatted: string;
+  };
+  hederaTestnet?: {
+    accountId: string;
+    hbarFormatted: string;
+    sauceFormatted: string;
+  };
+}
+
+export interface PolicyCheckItem {
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ExecutionReceiptDetails {
+  network: string;
+  venue: string;
+  routerAddressOrId: string;
+  signalDirection: Direction;
+  pair: MarketPair;
+  tokenInSymbol: string;
+  tokenOutSymbol: string;
+  amountInFormatted: string;
+  expectedOutFormatted: string;
+  minOutEnforced?: string;
+  blockNumberOrTxId: string;
+  explorerUrl: string;
+}
+
 export interface AgentTaskRecord {
   taskId: string;
+  decisionId?: string;
   operation: AgentTaskOperation;
   prompt: string;
   createdAtIso: string;
@@ -238,6 +289,10 @@ export interface AgentTaskRecord {
   ensExplorerUrl?: string | null;
   hcsCommitTxUrl?: string | null;
   guardrailReason?: string;
+  walletSnapshotBefore?: WalletBalancesSnapshot;
+  walletSnapshotAfter?: WalletBalancesSnapshot;
+  policyChecks?: PolicyCheckItem[];
+  executionReceipt?: ExecutionReceiptDetails;
   humanApprovalParams?: {
     pair: MarketPair;
     tradeAmount: number;

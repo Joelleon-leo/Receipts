@@ -1,3 +1,4 @@
+import { gradeAllFromMirrorNode } from "./grader.js";
 import type Groq from "groq-sdk";
 import { getEnsParentDomain } from "./config.js";
 import { resolveAllSellersFromEns, type EnsAgentProfile } from "./ens.js";
@@ -8,23 +9,27 @@ import {
   evaluateTradeGuardrails,
   type TradeGuardrailPolicy,
 } from "./guardrails.js";
-import { ensureHcsTopicId, postAgentDecisionToHcs } from "./hcs.js";
+import { ensureHcsTopicId, postAgentDecisionToHcs, submitHcsMessage } from "./hcs.js";
 import {
   executeSaucerSwapTrade,
   getHederaBalances,
   getSaucerSwapQuote,
+  SAUCERSWAP_TESTNET,
   type SaucerSwapTradeResult,
 } from "./saucerswap.js";
 import type {
   BuyerAgentStep,
+  ExecutionReceiptDetails,
   HcsSubmitResult,
   MarketPair,
+  PolicyCheckItem,
   UniswapSwapResult,
   VenuePreference,
+  WalletBalancesSnapshot,
 } from "./types.js";
 import {
+  BASE_SEPOLIA_UNISWAP_V3,
   executeUniswapSwapBaseSepolia,
-  fetchUniswapEthUsdcPrice,
   getBaseSepoliaBalances,
 } from "./uniswap.js";
 import { payAndFetchSignal, type PaidSignalResult } from "./x402Client.js";
@@ -42,6 +47,7 @@ export interface BuyerAgentRunInput {
 }
 
 export interface BuyerAgentRunResult {
+  decisionId?: string;
   status: "EXECUTED" | "NEEDS_HUMAN_APPROVAL" | "ABORTED_NO_TRUSTED_SELLER" | "REJECTED_BY_GUARDRAIL";
   groqReasoning: string;
   selectedSeller: EnsAgentProfile | null;
@@ -51,6 +57,10 @@ export interface BuyerAgentRunResult {
   uniswapSwap: UniswapSwapResult | null;
   saucerSwap: SaucerSwapTradeResult | null;
   decisionAuditTx: HcsSubmitResult | null;
+  walletSnapshotBefore?: WalletBalancesSnapshot;
+  walletSnapshotAfter?: WalletBalancesSnapshot;
+  policyChecks?: PolicyCheckItem[];
+  executionReceipt?: ExecutionReceiptDetails;
   steps: BuyerAgentStep[];
   guardrailReason: string;
 }
@@ -75,7 +85,6 @@ async function selectSellerWithGroq(params: {
     const check = evaluateSellerEligibility(p, params.policy);
     return {
       ensName: p.ensName,
-      claimedWinRate: p.claimedWinRate,
       verifiedWinRate: p.verifiedWinRate,
       cheatCount: p.cheatCount,
       status: p.status,
@@ -103,7 +112,7 @@ async function selectSellerWithGroq(params: {
             reasoning: {
               type: "string",
               description:
-                "Concise 2-3 sentence explanation citing verifiedWinRate vs claimedWinRate and why cheaters/untrusted bots were rejected.",
+                "Concise 2-3 sentence explanation citing the recorded directional accuracy and why cheaters/untrusted bots were rejected.",
             },
           },
           required: ["selectedEnsName", "reasoning"],
@@ -151,6 +160,25 @@ async function selectSellerWithGroq(params: {
   };
 }
 
+function validateSellerEndpointUrl(parsed: URL): void {
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "localhost" || host === "127.0.0.1";
+  const isPrivateOrMetadata =
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host.startsWith("169.254.") ||
+    host.startsWith("10.") ||
+    host.startsWith("192.168.") ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+
+  if (isPrivateOrMetadata) {
+    throw new Error(`SSRF guardrail blocked unsafe seller endpoint host: ${host}`);
+  }
+  if (parsed.protocol !== "https:" && !(isLoopback && parsed.protocol === "http:")) {
+    throw new Error(`SSRF guardrail requires HTTPS seller endpoint (got ${parsed.protocol})`);
+  }
+}
+
 function buildPayableEndpoint(rawEndpoint: string, pair: MarketPair, overrideBase?: string): string {
   const parsed = new URL(rawEndpoint);
   if (overrideBase) {
@@ -158,6 +186,7 @@ function buildPayableEndpoint(rawEndpoint: string, pair: MarketPair, overrideBas
     parsed.protocol = override.protocol;
     parsed.host = override.host;
   }
+  validateSellerEndpointUrl(parsed);
   parsed.searchParams.set("pair", pair);
   return parsed.toString();
 }
@@ -166,6 +195,7 @@ export async function runBuyerAgent(
   input: BuyerAgentRunInput,
   onStep?: (step: BuyerAgentStep) => void
 ): Promise<BuyerAgentRunResult> {
+  const decisionId = `DEC-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
   const steps: BuyerAgentStep[] = [];
   const emit = (step: string, detail: string, txUrl?: string) => {
     const entry: BuyerAgentStep = {
@@ -187,28 +217,51 @@ export async function runBuyerAgent(
 
   // 1. Live ENS Discovery on Ethereum Sepolia
   emit("ENS_DISCOVERY", `Resolving live ENSIP-26 & ENSIP-31 profiles under ${getEnsParentDomain()} on Sepolia...`);
-  const profiles = await resolveAllSellersFromEns();
+  const expectedVenue = input.pair === "ETH/USDC" ? "UNISWAP_BASE_SEPOLIA" : "SAUCERSWAP_HEDERA";
+  if (input.venuePreference && input.venuePreference !== "AUTO" && input.venuePreference !== expectedVenue) {
+    throw new Error("Choose the execution venue matching the signal pair.");
+  }
+  const [profiles, summaries] = await Promise.all([resolveAllSellersFromEns(), gradeAllFromMirrorNode(topicId)]);
   const rejectedSellers: Array<{ ensName: string; reason: string }> = [];
   const eligibleProfiles: EnsAgentProfile[] = [];
 
   for (const p of profiles) {
     const check = evaluateSellerEligibility(p, policy);
-    if (check.eligible) {
-      eligibleProfiles.push(p);
+    const summary = summaries.find(row => row.sellerId === p.sellerId);
+    const rounds = summary?.history.filter(row => row.pair === input.pair &&
+      ["WIN", "LOSS", "AUTO_LOSS_NO_REVEAL"].includes(row.verdict)) ?? [];
+    const wins = rounds.filter(row => row.verdict === "WIN").length;
+    let reason: string | undefined;
+    if (summary?.cheatCount) {
+      reason = `HCS history contains ${summary.cheatCount} integrity flag(s).`;
+    } else if (!summary || !rounds.length) {
+      reason = `No scored ${input.pair} rounds. Flat and ungradable forecasts do not count toward accuracy.`;
+    } else if (p.verifiedWinRate !== summary.verifiedWinRate) {
+      reason = "The published ENS score differs from the gateway grade.";
+    } else if (100 * wins / rounds.length < policy.minVerifiedWinRate) {
+      reason = `${wins}/${rounds.length} directional hits for ${input.pair}, below the ${policy.minVerifiedWinRate}% threshold.`;
+    } else if (!check.eligible) {
+      reason = check.reason;
+    }
+
+    if (reason) {
+      rejectedSellers.push({ ensName: p.ensName, reason });
     } else {
-      rejectedSellers.push({ ensName: p.ensName, reason: check.reason });
+      eligibleProfiles.push(p);
     }
   }
 
   // 2. Groq Reasoning & Selection
-  emit("GROQ_EVALUATION", "Groq reasoning engine analyzing live ENSv2 verified win rates and cheat records...");
-  const groqPlan = await selectSellerWithGroq({
-    profiles,
+  if (eligibleProfiles.length) {
+    emit("GROQ_EVALUATION", "Comparing eligible seller profiles...");
+  }
+  const groqPlan = eligibleProfiles.length ? await selectSellerWithGroq({
+    profiles: eligibleProfiles,
     pair: input.pair,
     tradeAmount: input.tradeAmount,
     policy,
-  });
-  emit(
+  }) : { selectedEnsName: null, reasoning: "Every seller failed the evidence or policy checks.", modelUsed: "policy" };
+  if (eligibleProfiles.length) emit(
     "GROQ_REASONED",
     `Groq ${groqPlan.modelUsed} selected ${groqPlan.selectedEnsName ?? "NONE"}: ${groqPlan.reasoning}`
   );
@@ -220,10 +273,11 @@ export async function runBuyerAgent(
     null;
 
   if (!selectedSeller || !selectedSeller.endpoint) {
-    emit(
-      "ABORTED",
-      `No trusted seller meets >= ${policy.minVerifiedWinRate}% verified win rate. Protecting capital — no signal bought, no swap executed.`
-    );
+    const refusal = `No seller qualifies for ${input.pair}. The buyer stopped before purchasing a signal.`;
+    emit("ABORTED", refusal);
+    for (const seller of rejectedSellers) {
+      emit("ABORTED", `${seller.ensName}: ${seller.reason}`);
+    }
     const audit = await postAgentDecisionToHcs(topicId, {
       buyerEns,
       selectedSeller: null,
@@ -251,7 +305,7 @@ export async function runBuyerAgent(
       saucerSwap: null,
       decisionAuditTx: audit,
       steps,
-      guardrailReason: "All sellers failed deterministic verifiedWinRate / anti-cheat eligibility.",
+      guardrailReason: refusal,
     };
   }
 
@@ -260,6 +314,24 @@ export async function runBuyerAgent(
     `Selected ${selectedSeller.ensName} (${selectedSeller.verifiedWinRate}% verified). Rejected: ${rejectedSellers.map((r) => `${r.ensName} (${r.reason})`).join("; ")}`,
     selectedSeller.ensAppUrl
   );
+
+  const unitLabel = input.pair === "ETH/USDC" ? "USDC" : "HBAR";
+  const effectiveCap = input.pair === "ETH/USDC" ? policy.maxTradeUsdc : policy.maxTradeHbar;
+  const effectiveApprovalLimit =
+    input.pair === "ETH/USDC" ? policy.humanApprovalThresholdUsdc : policy.humanApprovalThresholdHbar;
+
+  const invalidSize = !Number.isFinite(input.tradeAmount) || input.tradeAmount <= 0 || input.tradeAmount > effectiveCap;
+  if (invalidSize || (input.tradeAmount > effectiveApprovalLimit && !input.humanApproved)) {
+    const reason = invalidSize
+      ? `Requested amount must be positive and within ${effectiveCap} ${unitLabel}.`
+      : `Authorize a research fee up to 0.05 HBAR and a trade budget of ${input.tradeAmount} ${unitLabel}. No signal has been purchased.`;
+    emit(invalidSize ? "GUARDRAIL_REJECTED" : "NEEDS_HUMAN_APPROVAL", reason);
+    return {
+      decisionId, status: invalidSize ? "REJECTED_BY_GUARDRAIL" : "NEEDS_HUMAN_APPROVAL",
+      groqReasoning: groqPlan.reasoning, selectedSeller, rejectedSellers, paidSignal: null,
+      routedVenues: [], uniswapSwap: null, saucerSwap: null, decisionAuditTx: null, steps, guardrailReason: reason,
+    };
+  }
 
   // 3. Pay $0.02 (0.05 HBAR) via x402 -> Blocky402 on Hedera Testnet
   const targetEndpoint = buildPayableEndpoint(
@@ -272,7 +344,13 @@ export async function runBuyerAgent(
     `Paying ${selectedSeller.priceHbar ?? 0.05} HBAR via x402 (${selectedSeller.paymentPreference ?? "hedera:testnet"}) to unlock ${input.pair} signal...`
   );
   const paidSignal = await payAndFetchSignal(targetEndpoint);
-  const signalDirection = paidSignal.payload.signal.direction;
+  const delivery = paidSignal.payload.signal;
+  if (!paidSignal.settlement?.success || !paidSignal.settlement.transaction ||
+      !paidSignal.payload.ok || delivery.pair !== input.pair || delivery.ensName !== selectedSeller.ensName ||
+      delivery.sellerId !== selectedSeller.sellerId || !["UP", "DOWN"].includes(delivery.direction)) {
+    throw new Error("Payment or signal identity could not be verified. Trade stopped.");
+  }
+  const signalDirection = delivery.direction;
   emit(
     "SIGNAL_UNLOCKED",
     `Unlocked ${paidSignal.payload.signal.pair}: ${signalDirection} (${paidSignal.payload.signal.rationale})`,
@@ -280,21 +358,21 @@ export async function runBuyerAgent(
   );
 
   // 4. Determine Smart Asset Routing, Inspect Held Balances & Estimate Live Slippage
-  const pref = input.venuePreference ?? "AUTO";
-  const routedVenues: Array<"UNISWAP_BASE_SEPOLIA" | "SAUCERSWAP_HEDERA"> =
-    pref === "BOTH"
-      ? ["UNISWAP_BASE_SEPOLIA", "SAUCERSWAP_HEDERA"]
-      : pref === "UNISWAP_BASE_SEPOLIA"
-        ? ["UNISWAP_BASE_SEPOLIA"]
-        : pref === "SAUCERSWAP_HEDERA"
-          ? ["SAUCERSWAP_HEDERA"]
-          : input.pair === "ETH/USDC"
-            ? ["UNISWAP_BASE_SEPOLIA"]
-            : ["SAUCERSWAP_HEDERA"];
+  const routedVenues: Array<"UNISWAP_BASE_SEPOLIA" | "SAUCERSWAP_HEDERA"> = [expectedVenue];
 
   const balanceNotes: string[] = [];
+  const walletSnapshotBefore: WalletBalancesSnapshot = {
+    capturedAtIso: new Date().toISOString(),
+  };
+
   if (routedVenues.includes("UNISWAP_BASE_SEPOLIA")) {
     const baseBal = await getBaseSepoliaBalances();
+    walletSnapshotBefore.baseSepolia = {
+      address: baseBal.address,
+      ethFormatted: baseBal.ethFormatted,
+      usdcFormatted: baseBal.usdcFormatted,
+      wethFormatted: baseBal.wethFormatted,
+    };
     const tradePlan =
       signalDirection === "UP"
         ? `Signal UP -> buy WETH using held USDC`
@@ -305,9 +383,14 @@ export async function runBuyerAgent(
   }
   if (routedVenues.includes("SAUCERSWAP_HEDERA")) {
     const hBal = await getHederaBalances();
+    walletSnapshotBefore.hederaTestnet = {
+      accountId: hBal.accountId,
+      hbarFormatted: hBal.hbarFormatted,
+      sauceFormatted: hBal.sauceFormatted,
+    };
     const hPlan =
-      signalDirection === "UP" && hBal.sauceRaw > 0n
-        ? `Signal UP -> rotate held SAUCE -> HBAR (or HBAR -> SAUCE if small)`
+      signalDirection === "UP"
+        ? `Signal UP -> rotate held SAUCE -> HBAR`
         : `Buy SAUCE using held HBAR`;
     balanceNotes.push(
       `Hedera Testnet holds ${hBal.hbarFormatted} HBAR & ${hBal.sauceFormatted} SAUCE (${hPlan})`
@@ -317,17 +400,9 @@ export async function runBuyerAgent(
     emit("WALLET_BALANCES", balanceNotes.join(" | "));
   }
 
-  let estimatedSlippagePct = 0.25;
-  if (routedVenues.includes("SAUCERSWAP_HEDERA")) {
-    const ssQuote = await getSaucerSwapQuote(
-      input.pair === "HBAR/SAUCE" ? input.tradeAmount : 1
-    );
-    estimatedSlippagePct = Math.max(estimatedSlippagePct, ssQuote.priceImpactPct);
-  }
-  if (routedVenues.includes("UNISWAP_BASE_SEPOLIA")) {
-    const uniQuote = await fetchUniswapEthUsdcPrice();
-    estimatedSlippagePct = Math.max(estimatedSlippagePct, uniQuote.priceImpactPct);
-  }
+  const estimatedSlippagePct = expectedVenue === "SAUCERSWAP_HEDERA"
+    ? (await getSaucerSwapQuote(input.tradeAmount)).priceImpactPct
+    : undefined;
 
   // 5. Deterministic Risk Guardrails
   const guardrailDecision = evaluateTradeGuardrails({
@@ -339,9 +414,43 @@ export async function runBuyerAgent(
     humanApproved: Boolean(input.humanApproved),
   });
 
+  const policyChecks: PolicyCheckItem[] = [
+    {
+      label: "Seller not PRUNED & 0 cheats",
+      passed: selectedSeller.status !== "PRUNED" && selectedSeller.cheatCount === 0,
+      detail: `${selectedSeller.ensName} (${selectedSeller.status}, ${selectedSeller.cheatCount} cheats)`,
+    },
+    {
+      label: `Verified accuracy >= ${policy.minVerifiedWinRate}%`,
+      passed: guardrailDecision.checks.minWinRatePassed,
+      detail: `${selectedSeller.verifiedWinRate ?? 0}% verified`,
+    },
+    {
+      label: `Trade size <= ${effectiveCap} ${unitLabel}`,
+      passed: guardrailDecision.checks.maxCapPassed,
+      detail: `${input.tradeAmount} ${unitLabel} requested`,
+    },
+    ...(estimatedSlippagePct === undefined ? [] : [{
+      label: `Quoted price impact <= ${policy.maxSlippagePct}%`,
+      passed: guardrailDecision.checks.slippagePassed,
+      detail: `${estimatedSlippagePct.toFixed(2)}% estimated`,
+    }]),
+    {
+      label: "Human approval policy",
+      passed: guardrailDecision.checks.humanApproved,
+      detail:
+        input.tradeAmount > effectiveApprovalLimit
+          ? input.humanApproved
+            ? "Explicitly approved by user"
+            : `Paused above ${effectiveApprovalLimit} ${unitLabel} threshold`
+          : `Auto-approved (<= ${effectiveApprovalLimit} ${unitLabel})`,
+    },
+  ];
+
   if (guardrailDecision.status === "NEEDS_HUMAN_APPROVAL") {
     emit("NEEDS_HUMAN_APPROVAL", guardrailDecision.reason);
     return {
+      decisionId,
       status: "NEEDS_HUMAN_APPROVAL",
       groqReasoning: groqPlan.reasoning,
       selectedSeller,
@@ -351,6 +460,8 @@ export async function runBuyerAgent(
       uniswapSwap: null,
       saucerSwap: null,
       decisionAuditTx: null,
+      walletSnapshotBefore,
+      policyChecks,
       steps,
       guardrailReason: guardrailDecision.reason,
     };
@@ -359,6 +470,8 @@ export async function runBuyerAgent(
   if (guardrailDecision.status === "REJECTED") {
     emit("GUARDRAIL_REJECTED", guardrailDecision.reason);
     const audit = await postAgentDecisionToHcs(topicId, {
+      stage: "RESULT",
+      decisionId,
       buyerEns,
       selectedSeller: selectedSeller.ensName,
       rejectedSellers,
@@ -369,6 +482,7 @@ export async function runBuyerAgent(
       timestampMs: Date.now(),
     });
     return {
+      decisionId,
       status: "REJECTED_BY_GUARDRAIL",
       groqReasoning: groqPlan.reasoning,
       selectedSeller,
@@ -378,12 +492,37 @@ export async function runBuyerAgent(
       uniswapSwap: null,
       saucerSwap: null,
       decisionAuditTx: audit,
+      walletSnapshotBefore,
+      policyChecks,
       steps,
       guardrailReason: guardrailDecision.reason,
     };
   }
 
   emit("GUARDRAILS_PASSED", guardrailDecision.reason);
+
+  // Stage 1 HCS Audit: Pre-execution AGENT_INTENT before touching DEX wallets
+  const intendedVenue = routedVenues.includes("SAUCERSWAP_HEDERA")
+    ? "SAUCERSWAP_HEDERA"
+    : "UNISWAP_BASE_SEPOLIA";
+  await submitHcsMessage(
+    topicId,
+    {
+      type: "AGENT_DECISION",
+      version: 1,
+      stage: "INTENT",
+      decisionId,
+      buyerEns,
+      selectedSeller: selectedSeller.ensName,
+      rejectedSellers,
+      ...(paidSignal.settlement?.transaction ? { x402TxHash: paidSignal.settlement.transaction } : {}),
+      guardrails: guardrailDecision.checks,
+      routedVenue: intendedVenue,
+      summary: `Pre-execution intent (${input.pair} ${signalDirection}, size ${input.tradeAmount})`,
+      timestampMs: Date.now(),
+    },
+    { waitForMirror: false }
+  );
 
   // 6. Execute Real Onchain Swap(s)
   let uniswapSwap: UniswapSwapResult | null = null;
@@ -418,6 +557,11 @@ export async function runBuyerAgent(
       amountHuman: usdcAmount,
       slippageTolerance: policy.maxSlippagePct,
     });
+    policyChecks.push({
+      label: "Uniswap execution limits",
+      passed: true,
+      detail: `Execution quote checked against the ${policy.maxSlippagePct}% limit.`,
+    });
     emit(
       "UNISWAP_CONFIRMED",
       `Swapped ${uniswapSwap.amountInFormatted ?? usdcAmount} ${uniswapSwap.tokenInSymbol ?? "USDC"} -> ~${uniswapSwap.expectedOutFormatted ?? ""} ${uniswapSwap.tokenOutSymbol ?? "WETH"} on Base Sepolia (Block ${uniswapSwap.blockNumber})`,
@@ -425,14 +569,72 @@ export async function runBuyerAgent(
     );
   }
 
-  // 7. Write Final AI Decision Audit Trail to Hedera HCS
+  // 7. Capture Post-Execution Wallet Snapshot & Write Stage 2 HCS Audit (AGENT_RESULT)
+  const walletSnapshotAfter: WalletBalancesSnapshot = {
+    capturedAtIso: new Date().toISOString(),
+  };
+  if (routedVenues.includes("UNISWAP_BASE_SEPOLIA")) {
+    const baseAfter = await getBaseSepoliaBalances().catch(() => null);
+    if (baseAfter) {
+      walletSnapshotAfter.baseSepolia = {
+        address: baseAfter.address,
+        ethFormatted: baseAfter.ethFormatted,
+        usdcFormatted: baseAfter.usdcFormatted,
+        wethFormatted: baseAfter.wethFormatted,
+      };
+    }
+  }
+  if (routedVenues.includes("SAUCERSWAP_HEDERA")) {
+    const hAfter = await getHederaBalances().catch(() => null);
+    if (hAfter) {
+      walletSnapshotAfter.hederaTestnet = {
+        accountId: hAfter.accountId,
+        hbarFormatted: hAfter.hbarFormatted,
+        sauceFormatted: hAfter.sauceFormatted,
+      };
+    }
+  }
+
+  const executionReceipt: ExecutionReceiptDetails | undefined = uniswapSwap
+    ? {
+        network: "Base Sepolia (84532)",
+        venue: uniswapSwap.routing,
+        routerAddressOrId: BASE_SEPOLIA_UNISWAP_V3.swapRouter02,
+        signalDirection,
+        pair: input.pair,
+        tokenInSymbol: uniswapSwap.tokenInSymbol ?? "USDC",
+        tokenOutSymbol: uniswapSwap.tokenOutSymbol ?? "WETH",
+        amountInFormatted: uniswapSwap.amountInFormatted ?? String(input.tradeAmount),
+        expectedOutFormatted: uniswapSwap.expectedOutFormatted ?? uniswapSwap.expectedOutRaw,
+        blockNumberOrTxId: `Block ${uniswapSwap.blockNumber}`,
+        explorerUrl: uniswapSwap.baseScanTxUrl,
+      }
+    : saucerSwap
+      ? {
+          network: "Hedera Testnet",
+          venue: "SaucerSwap V1 Router V3",
+          routerAddressOrId: SAUCERSWAP_TESTNET.routerContractId,
+          signalDirection,
+          pair: input.pair,
+          tokenInSymbol: saucerSwap.tokenInSymbol,
+          tokenOutSymbol: saucerSwap.tokenOutSymbol,
+          amountInFormatted: saucerSwap.amountInFormatted,
+          expectedOutFormatted: saucerSwap.expectedOutFormatted,
+          minOutEnforced: saucerSwap.minSauceOutFormatted,
+          blockNumberOrTxId: saucerSwap.transactionId,
+          explorerUrl: saucerSwap.hashScanTxUrl,
+        }
+      : undefined;
+
   const primaryVenue = saucerSwap ? "SAUCERSWAP_HEDERA" : "UNISWAP_BASE_SEPOLIA";
   const auditTx = await postAgentDecisionToHcs(topicId, {
+    stage: "RESULT",
+    decisionId,
     buyerEns,
     selectedSeller: selectedSeller.ensName,
     rejectedSellers,
     ...(paidSignal.settlement?.transaction ? { x402TxHash: paidSignal.settlement.transaction } : {}),
-    guardrails: guardrailDecision.checks,
+    guardrails: { ...guardrailDecision.checks, slippagePassed: Boolean(uniswapSwap) || guardrailDecision.checks.slippagePassed },
     routedVenue: primaryVenue,
     ...(saucerSwap?.transactionId
       ? { swapTxHash: saucerSwap.transactionId, swapTxUrl: saucerSwap.hashScanTxUrl }
@@ -445,6 +647,7 @@ export async function runBuyerAgent(
   emit("HCS_AUDIT", "Published full AI decision & guardrail audit trail to Hedera HCS", auditTx.hashScanTxUrl);
 
   return {
+    decisionId,
     status: "EXECUTED",
     groqReasoning: groqPlan.reasoning,
     selectedSeller,
@@ -454,6 +657,10 @@ export async function runBuyerAgent(
     uniswapSwap,
     saucerSwap,
     decisionAuditTx: auditTx,
+    walletSnapshotBefore,
+    walletSnapshotAfter,
+    policyChecks,
+    ...(executionReceipt ? { executionReceipt } : {}),
     steps,
     guardrailReason: guardrailDecision.reason,
   };

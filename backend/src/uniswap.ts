@@ -190,6 +190,7 @@ async function requestUniswapQuote(params: {
   const data = (await res.json()) as RawUniswapQuoteApiResponse;
   const amountOutRaw = data.quote?.output?.amount ?? data.quote?.amountOut ?? "0";
   const outNum = Number(amountOutRaw);
+  if (!Number.isFinite(outNum) || outNum <= 0) throw new Error("Uniswap returned no positive output quote.");
   const inEth = Number(params.amountInWei) / 1e18;
   const ethPriceUsd =
     params.tokenIn.toLowerCase() === UNISWAP_TOKENS.baseSepolia.WETH.toLowerCase() ||
@@ -206,7 +207,7 @@ async function requestUniswapQuote(params: {
     amountOutRaw,
     ethPriceUsd: Number(ethPriceUsd.toFixed(4)),
     routing: data.routing ?? "CLASSIC",
-    priceImpactPct: Number(data.quote?.priceImpact ?? 0),
+    priceImpactPct: data.quote?.priceImpact == null ? null : Number(data.quote.priceImpact),
     permitData: data.permitData ?? null,
     rawQuote: data.quote ?? data,
     fetchedAtIso: new Date().toISOString(),
@@ -240,6 +241,7 @@ function isTradingApiUnavailableError(err: unknown): boolean {
     msg.includes("HTTP 404") ||
     msg.includes("UpstreamTimeoutError") ||
     msg.includes("No quotes") ||
+    msg === "Uniswap execution quote omitted price impact" ||
     lower.includes("timeout") ||
     lower.includes("aborted") ||
     lower.includes("fetch failed")
@@ -269,6 +271,13 @@ async function tryTradingApiSwapBaseSepolia(params: {
     slippageTolerance: params.slippage,
     timeoutMs: 3500,
   });
+
+  if (quoteResult.priceImpactPct == null || !Number.isFinite(quoteResult.priceImpactPct)) {
+    throw new Error("Uniswap execution quote omitted price impact");
+  }
+  if (quoteResult.priceImpactPct > params.slippage) {
+    throw new Error(`Uniswap quote impact ${quoteResult.priceImpactPct}% exceeds the ${params.slippage}% limit.`);
+  }
 
   if (params.tokenIn.toLowerCase() !== NATIVE_ZERO.toLowerCase()) {
     const approvalRes = await fetchWithRetry(
@@ -300,12 +309,6 @@ async function tryTradingApiSwapBaseSepolia(params: {
       });
       await publicClient.waitForTransactionReceipt({ hash: approveHash });
     }
-  }
-
-  if (quoteResult.priceImpactPct > params.slippage) {
-    throw new Error(
-      `Uniswap guardrail aborted swap: price impact ${quoteResult.priceImpactPct}% exceeds max slippage ${params.slippage}%`
-    );
   }
 
   let signature: `0x${string}` | undefined;
@@ -425,8 +428,8 @@ async function executeDirectBaseSepoliaV3Swap(params: {
     });
     const actualRate = Number(expectedOut) / Number(params.amountInRaw);
     const spotRate = Number(refSim.result[0]) / Number(refAmount);
-    const impactPct =
-      spotRate > 0 ? Math.max(0, ((spotRate - actualRate) / spotRate) * 100) : 0;
+    if (spotRate <= 0) throw new Error("Uniswap pool returned no price-impact reference quote.");
+    const impactPct = Math.max(0, ((spotRate - actualRate) / spotRate) * 100);
     if (impactPct > params.slippagePct) {
       throw new Error(
         `Base Sepolia pool impact ${impactPct.toFixed(2)}% exceeds max slippage ${params.slippagePct}%`
@@ -447,7 +450,7 @@ async function executeDirectBaseSepoliaV3Swap(params: {
         address: params.poolTokenIn,
         abi: ERC20_ABI,
         functionName: "approve",
-        args: [BASE_SEPOLIA_UNISWAP_V3.swapRouter02, params.amountInRaw * 10n],
+        args: [BASE_SEPOLIA_UNISWAP_V3.swapRouter02, params.amountInRaw],
       });
       await publicClient.waitForTransactionReceipt({ hash: approveHash });
     }
@@ -512,7 +515,8 @@ export async function executeUniswapSwapBaseSepolia(params: {
 }): Promise<UniswapSwapResult> {
   const slippage = params.slippageTolerance ?? 1.0;
   const balances = await getBaseSepoliaBalances();
-  const usdRequested = Math.max(0.1, Number(params.amountHuman) || 1);
+  const usdRequested = Number(params.amountHuman);
+  if (!Number.isFinite(usdRequested) || usdRequested <= 0) throw new Error("Enter a positive USDC budget.");
 
   // Determine signal-driven direction: buy appreciating currency using held currency
   const wantEthLong =
@@ -557,8 +561,14 @@ export async function executeUniswapSwapBaseSepolia(params: {
   }
 
   // Signal DOWN -> buy stable USDC using held WETH (if enough) or held native ETH
-  const ethEquivalent = Math.min(0.01, Math.max(0.0002, usdRequested / 3000));
-  const amountEthWei = parseUnits(ethEquivalent.toFixed(5), 18);
+  const { publicClient } = await getBaseSepoliaClients();
+  const budgetQuote = await publicClient.simulateContract({
+    address: BASE_SEPOLIA_UNISWAP_V3.quoterV2, abi: QUOTER_V2_ABI, functionName: "quoteExactInputSingle",
+    args: [{ tokenIn: UNISWAP_TOKENS.baseSepolia.USDC, tokenOut: UNISWAP_TOKENS.baseSepolia.WETH,
+      amountIn: parseUnits(params.amountHuman, 6), fee: BASE_SEPOLIA_UNISWAP_V3.usdcWethPoolFee, sqrtPriceLimitX96: 0n }],
+  });
+  const amountEthWei = budgetQuote.result[0];
+  if (amountEthWei <= 0n) throw new Error("USDC budget returned no executable ETH amount.");
   const useWeth = balances.wethWei >= amountEthWei;
   if (!useWeth && balances.ethWei <= amountEthWei) {
     throw new Error(
@@ -574,7 +584,7 @@ export async function executeUniswapSwapBaseSepolia(params: {
         tokenInSymbol: "WETH",
         tokenOutSymbol: "USDC",
         amountInRaw: amountEthWei.toString(),
-        amountInFormatted: ethEquivalent.toFixed(5),
+        amountInFormatted: formatUnits(amountEthWei, 18),
         outDecimals: 6,
         slippage,
       });
@@ -592,7 +602,7 @@ export async function executeUniswapSwapBaseSepolia(params: {
     tokenInSymbol: useWeth ? "WETH" : "ETH",
     tokenOutSymbol: "USDC",
     amountInRaw: amountEthWei,
-    amountInFormatted: ethEquivalent.toFixed(5),
+    amountInFormatted: formatUnits(amountEthWei, 18),
     outDecimals: 6,
     slippagePct: slippage,
   });

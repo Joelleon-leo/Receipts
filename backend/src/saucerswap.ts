@@ -189,7 +189,8 @@ export async function getSaucerSwapQuote(amountHbar: number): Promise<SaucerSwap
   ]);
 
   const outRaw = amounts[1] ?? 0n;
-  const refOut = refAmounts[1] ?? 1n;
+  const refOut = refAmounts[1] ?? 0n;
+  if (outRaw <= 0n || refOut <= 0n) throw new Error("SaucerSwap returned an incomplete quote.");
 
   const actualRate = Number(outRaw) / Number(amountTinybars);
   const spotRate = Number(refOut) / Number(refTinybars);
@@ -299,12 +300,14 @@ export async function executeSaucerSwapTrade(params: {
           expectedOutFormatted: hbarOutFmt,
         };
       }
-    } catch {
-      // Fall back cleanly to HBAR -> SAUCE if HTS router spender allowance is unsupported
+    } catch (cause) {
+      throw new Error("SAUCE to HBAR swap failed", { cause });
     }
   }
 
-  // Default / DOWN: spend held HBAR -> buy SAUCE
+  if (params.signalDirection === "UP") throw new Error("Cannot complete SAUCE to HBAR rotation with the available balance and route.");
+
+  // DOWN: spend held HBAR -> buy SAUCE
   const expectedOut = BigInt(quote.expectedSauceRaw);
   const amountOutMin = (expectedOut * (10_000n - slippageBps)) / 10_000n;
 

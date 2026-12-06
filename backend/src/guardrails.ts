@@ -55,11 +55,14 @@ export function evaluateSellerEligibility(
       reason: `Has ${profile.cheatCount} caught cheat attempt(s) on Hedera HCS`,
     };
   }
-  const verified = profile.verifiedWinRate ?? 0;
+  if (profile.status !== "ACTIVE" || profile.verifiedWinRate == null) {
+    return { eligible: false, reason: "Missing active status or directional accuracy on ENS" };
+  }
+  const verified = profile.verifiedWinRate;
   if (verified < policy.minVerifiedWinRate) {
     return {
       eligible: false,
-      reason: `Verified win rate ${verified}% < required ${policy.minVerifiedWinRate}% (claimed ${profile.claimedWinRate ?? 0}% ignored)`,
+      reason: `Verified win rate ${verified}% < required ${policy.minVerifiedWinRate}%`,
     };
   }
   if (!profile.endpoint) {
@@ -79,7 +82,7 @@ export function evaluateTradeGuardrails(params: {
   pair: MarketPair;
   tradeAmount: number;
   sellerVerifiedWinRate: number;
-  estimatedSlippagePct: number;
+  estimatedSlippagePct: number | undefined;
   policy: TradeGuardrailPolicy;
   humanApproved: boolean;
 }): TradeGuardrailDecision {
@@ -96,7 +99,7 @@ export function evaluateTradeGuardrails(params: {
     Number.isFinite(params.tradeAmount) &&
     params.tradeAmount > 0 &&
     params.tradeAmount <= maxCap;
-  const slippagePassed = params.estimatedSlippagePct <= params.policy.maxSlippagePct;
+  const slippagePassed = params.estimatedSlippagePct !== undefined && params.estimatedSlippagePct <= params.policy.maxSlippagePct;
 
   if (!minWinRatePassed) {
     return {
@@ -124,7 +127,7 @@ export function evaluateTradeGuardrails(params: {
     };
   }
 
-  if (!slippagePassed) {
+  if (params.estimatedSlippagePct !== undefined && !slippagePassed) {
     return {
       status: "REJECTED",
       reason: `Estimated price impact ${params.estimatedSlippagePct}% exceeds max slippage ${params.policy.maxSlippagePct}%`,
@@ -144,7 +147,7 @@ export function evaluateTradeGuardrails(params: {
       checks: {
         minWinRatePassed: true,
         maxCapPassed: true,
-        slippagePassed: true,
+        slippagePassed,
         humanApproved: false,
       },
     };
@@ -152,11 +155,13 @@ export function evaluateTradeGuardrails(params: {
 
   return {
     status: "APPROVED",
-    reason: `All deterministic guardrails passed (${params.tradeAmount} ${unit}, impact ${params.estimatedSlippagePct}%)`,
+    reason: params.estimatedSlippagePct === undefined
+      ? `Budget and approval checks passed for ${params.tradeAmount} ${unit}. Uniswap will check the execution quote.`
+      : `All deterministic guardrails passed (${params.tradeAmount} ${unit}, impact ${params.estimatedSlippagePct}%)`,
     checks: {
       minWinRatePassed: true,
       maxCapPassed: true,
-      slippagePassed: true,
+      slippagePassed,
       humanApproved: true,
     },
   };

@@ -73,8 +73,8 @@ export function createHederaX402Fetch(): typeof globalThis.fetch {
         {
           network: HEDERA_TESTNET_CAIP2 as Network,
           asset: HBAR_ASSET_ID,
-          // Guardrail: cap single x402 payment at 1 HBAR (100,000,000 tinybars)
-          maxAmountPerPayment: "100000000",
+          // Guardrail: cap single x402 payment at 0.05 HBAR (5,000,000 tinybars)
+          maxAmountPerPayment: "5000000",
         },
       ],
     },
@@ -126,10 +126,6 @@ export async function payAndFetchSignal(signalUrl: string): Promise<PaidSignalRe
       }
     }
 
-    if (response.status >= 500 && attempt === 0) {
-      await new Promise((r) => setTimeout(r, 1000));
-      continue;
-    }
     break;
   }
 
