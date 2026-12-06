@@ -223,7 +223,11 @@ export async function runBuyerAgent(
   }
   const [profiles, summaries] = await Promise.all([resolveAllSellersFromEns(), gradeAllFromMirrorNode(topicId)]);
   const rejectedSellers: Array<{ ensName: string; reason: string }> = [];
-  const eligibleProfiles: EnsAgentProfile[] = [];
+  const eligibleSellers: Array<{
+    profile: EnsAgentProfile;
+    pairAccuracy: number;
+    scoredRounds: number;
+  }> = [];
 
   for (const p of profiles) {
     const check = evaluateSellerEligibility(p, policy);
@@ -231,6 +235,7 @@ export async function runBuyerAgent(
     const rounds = summary?.history.filter(row => row.pair === input.pair &&
       ["WIN", "LOSS", "AUTO_LOSS_NO_REVEAL"].includes(row.verdict)) ?? [];
     const wins = rounds.filter(row => row.verdict === "WIN").length;
+    const pairAccuracy = rounds.length ? 100 * wins / rounds.length : 0;
     let reason: string | undefined;
     if (summary?.cheatCount) {
       reason = `HCS history contains ${summary.cheatCount} integrity flag(s).`;
@@ -238,7 +243,7 @@ export async function runBuyerAgent(
       reason = `No scored ${input.pair} rounds. Flat and ungradable forecasts do not count toward accuracy.`;
     } else if (p.verifiedWinRate !== summary.verifiedWinRate) {
       reason = "The published ENS score differs from the gateway grade.";
-    } else if (100 * wins / rounds.length < policy.minVerifiedWinRate) {
+    } else if (pairAccuracy < policy.minVerifiedWinRate) {
       reason = `${wins}/${rounds.length} directional hits for ${input.pair}, below the ${policy.minVerifiedWinRate}% threshold.`;
     } else if (!check.eligible) {
       reason = check.reason;
@@ -247,29 +252,42 @@ export async function runBuyerAgent(
     if (reason) {
       rejectedSellers.push({ ensName: p.ensName, reason });
     } else {
-      eligibleProfiles.push(p);
+      eligibleSellers.push({ profile: p, pairAccuracy, scoredRounds: rounds.length });
     }
   }
 
-  // 2. Groq Reasoning & Selection
-  if (eligibleProfiles.length) {
-    emit("GROQ_EVALUATION", "Comparing eligible seller profiles...");
+  // Rank using verified results for the selected market before asking Groq to reason.
+  eligibleSellers.sort((a, b) => b.pairAccuracy - a.pairAccuracy ||
+    b.scoredRounds - a.scoredRounds ||
+    a.profile.ensName.localeCompare(b.profile.ensName));
+  const leader = eligibleSellers[0];
+  const topProfiles = leader ? eligibleSellers
+    .filter(s => s.pairAccuracy === leader.pairAccuracy && s.scoredRounds === leader.scoredRounds)
+    .map(s => s.profile) : [];
+  let groqPlan: GroqSelectionPlan = {
+    selectedEnsName: leader?.profile.ensName ?? null,
+    reasoning: leader
+      ? `Ranked eligible sellers by verified ${input.pair} accuracy and scored sample size.`
+      : "Every seller failed the evidence or policy checks.",
+    modelUsed: "policy",
+  };
+  if (leader) {
+    emit("GROQ_EVALUATION", `Top eligible ${input.pair} score: ${leader.pairAccuracy.toFixed(1)}% across ${leader.scoredRounds} scored round(s).`);
+    try {
+      groqPlan = await selectSellerWithGroq({
+        profiles: topProfiles,
+        pair: input.pair,
+        tradeAmount: input.tradeAmount,
+        policy,
+      });
+      emit("GROQ_REASONED", `Groq ${groqPlan.modelUsed} recommended ${groqPlan.selectedEnsName ?? "no seller"}: ${groqPlan.reasoning}`);
+    } catch {
+      emit("GROQ_REASONED", "Groq selection unavailable. Applying the verified seller ranking.");
+    }
   }
-  const groqPlan = eligibleProfiles.length ? await selectSellerWithGroq({
-    profiles: eligibleProfiles,
-    pair: input.pair,
-    tradeAmount: input.tradeAmount,
-    policy,
-  }) : { selectedEnsName: null, reasoning: "Every seller failed the evidence or policy checks.", modelUsed: "policy" };
-  if (eligibleProfiles.length) emit(
-    "GROQ_REASONED",
-    `Groq ${groqPlan.modelUsed} selected ${groqPlan.selectedEnsName ?? "NONE"}: ${groqPlan.reasoning}`
-  );
-
-  // Deterministic enforcement: Groq cannot override eligibility checks to pick a PRUNED seller
   const selectedSeller =
-    eligibleProfiles.find((p) => p.ensName === groqPlan.selectedEnsName) ??
-    eligibleProfiles.sort((a, b) => (b.verifiedWinRate ?? 0) - (a.verifiedWinRate ?? 0))[0] ??
+    topProfiles.find((p) => p.ensName === groqPlan.selectedEnsName) ??
+    leader?.profile ??
     null;
 
   if (!selectedSeller || !selectedSeller.endpoint) {
