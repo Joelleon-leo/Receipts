@@ -30,6 +30,10 @@ export const ENS_RECORD_KEYS = [
   "ai.status",
   "pay.preferred",
   "ai.erc8004",
+  "ai.reputationSource",
+  "agent-context",
+  "agent-endpoint",
+  "payment-preference",
 ] as const;
 
 export interface EnsAgentProfile {
@@ -47,6 +51,7 @@ export interface EnsAgentProfile {
   status: SellerStatus;
   paymentPreference: string | null;
   erc8004Ref: string | null;
+  reputationSource: string | null;
   ensAppUrl: string;
 }
 
@@ -202,18 +207,27 @@ export async function syncSellerRecordsToEns(params: {
   const topicId = params.summary.hcsTopicId || (await ensureHcsTopicId());
   const priceHbar = process.env.X402_PRICE_HBAR?.trim() || "0.05";
 
+  const signalEndpoint = `${baseUrl}/api/signal/${sellerId}`;
+  const reputationSource = `hedera-hcs:${topicId}`;
+  const capabilities = "market-signals,eth-usdc,hbar-sauce,commit-reveal";
+  const paymentPreference = "hedera:testnet:HBAR";
+
   const records = [
     { type: "address", address: account.address, coinType: 60 },
-    { type: "text", key: "ai.capabilities", value: "market-signals,eth-usdc,hbar-sauce,commit-reveal" },
-    { type: "text", key: "ai.endpoint", value: `${baseUrl}/api/signal/${sellerId}` },
+    { type: "text", key: "ai.capabilities", value: capabilities },
+    { type: "text", key: "ai.endpoint", value: signalEndpoint },
     { type: "text", key: "ai.hcsTopic", value: topicId },
     { type: "text", key: "ai.price", value: priceHbar },
     { type: "text", key: "ai.claimedWinRate", value: String(params.summary.claimedWinRate) },
     { type: "text", key: "ai.verifiedWinRate", value: String(params.summary.verifiedWinRate) },
     { type: "text", key: "ai.cheatCount", value: String(params.summary.cheatCount) },
     { type: "text", key: "ai.status", value: params.summary.status },
-    { type: "text", key: "pay.preferred", value: "hedera:testnet:HBAR" },
+    { type: "text", key: "pay.preferred", value: paymentPreference },
     { type: "text", key: "ai.erc8004", value: `hedera:testnet:${payToAccount}` },
+    { type: "text", key: "ai.reputationSource", value: reputationSource },
+    { type: "text", key: "agent-context", value: `${capabilities} (${reputationSource})` },
+    { type: "text", key: "agent-endpoint", value: signalEndpoint },
+    { type: "text", key: "payment-preference", value: paymentPreference },
   ];
 
   const batchTx = await runEnsCli<EnsCliTxCalldata>([
@@ -232,14 +246,9 @@ export async function syncSellerRecordsToEns(params: {
   return { ensName, txHash: sent.hash, explorerUrl: sent.explorerUrl };
 }
 
-/**
- * Resolves a single agent's ENSIP-26 / ENSIP-31 profile live from Ethereum Sepolia.
- * Zero hardcoded URLs, prices, or scores.
- */
-export async function resolveSellerFromEns(sellerId: SellerId): Promise<EnsAgentProfile> {
-  const cfg = getSellerConfigs()[sellerId];
-  const normalizedName = normalize(cfg.ensName);
-  const { publicClient } = await getSepoliaClients();
+export async function lookupEnsRecords(name: string) {
+  const normalizedName = normalize(name);
+  const publicClient = createPublicClient({ chain: sepolia, batch: { multicall: true }, transport: http(await getWorkingSepoliaRpcUrl()) });
 
   const [resolvedAddress, resolverAddress, values] = await Promise.all([
     publicClient.getEnsAddress({ name: normalizedName }).catch(() => null),
@@ -254,6 +263,17 @@ export async function resolveSellerFromEns(sellerId: SellerId): Promise<EnsAgent
   const byKey = new Map<string, string | null>();
   ENS_RECORD_KEYS.forEach((key, idx) => byKey.set(key, values[idx] ?? null));
 
+  return { name: normalizedName, resolvedAddress, resolverAddress, records: Object.fromEntries(byKey) };
+}
+
+/**
+ * Resolves a single agent's ENSIP-26 / ENSIP-31 profile live from Ethereum Sepolia.
+ * Zero hardcoded URLs, prices, or scores.
+ */
+export async function resolveSellerFromEns(sellerId: SellerId): Promise<EnsAgentProfile> {
+  const cfg = getSellerConfigs()[sellerId];
+  const { resolvedAddress, resolverAddress, records } = await lookupEnsRecords(cfg.ensName);
+  const byKey = new Map(Object.entries(records));
   const parsedVerified = byKey.get("ai.verifiedWinRate");
   const parsedClaimed = byKey.get("ai.claimedWinRate");
   const parsedPrice = byKey.get("ai.price");
@@ -265,16 +285,18 @@ export async function resolveSellerFromEns(sellerId: SellerId): Promise<EnsAgent
     ensName: cfg.ensName,
     resolvedAddress: resolvedAddress ?? null,
     resolverAddress: resolverAddress ?? null,
-    capabilities: byKey.get("ai.capabilities") ?? null,
-    endpoint: byKey.get("ai.endpoint") ?? null,
+    capabilities: byKey.get("ai.capabilities") ?? byKey.get("agent-context") ?? null,
+    endpoint: byKey.get("ai.endpoint") ?? byKey.get("agent-endpoint") ?? null,
     hcsTopic: byKey.get("ai.hcsTopic") ?? null,
     priceHbar: parsedPrice !== null ? Number(parsedPrice) : null,
     claimedWinRate: parsedClaimed !== null ? Number(parsedClaimed) : null,
-    verifiedWinRate: parsedVerified !== null ? Number(parsedVerified) : null,
+    verifiedWinRate: rawStatus === "ACTIVE" || rawStatus === "PRUNED"
+      ? (parsedCheats?.trim() && Number.isInteger(Number(parsedCheats)) && Number(parsedCheats) >= 0 && parsedVerified?.trim() && Number(parsedVerified) >= 0 && Number(parsedVerified) <= 100 ? Number(parsedVerified) : null) : null,
     cheatCount: parsedCheats !== null ? Number(parsedCheats) : 0,
     status: rawStatus === "PRUNED" ? "PRUNED" : "ACTIVE",
-    paymentPreference: byKey.get("pay.preferred") ?? null,
+    paymentPreference: byKey.get("pay.preferred") ?? byKey.get("payment-preference") ?? null,
     erc8004Ref: byKey.get("ai.erc8004") ?? null,
+    reputationSource: byKey.get("ai.reputationSource") ?? null,
     ensAppUrl: `https://sepolia.app.ens.domains/${encodeURIComponent(cfg.ensName)}`,
   };
 }

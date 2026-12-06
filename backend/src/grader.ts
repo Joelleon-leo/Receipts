@@ -54,6 +54,12 @@ export function saveWindowSnapshot(snapshot: WindowPriceSnapshot): void {
  * Snapshots real neutral starting market price via Uniswap Trading API (for ETH/USDC)
  * or live market spot (for HBAR/SAUCE).
  */
+export function scheduleLiveForecastWindow(nowMs = Date.now()) {
+  // Both HCS commits need time to reach consensus before sampling the opening quote.
+  const windowStartMs = nowMs + 90_000;
+  return { windowStartMs, windowEndMs: windowStartMs + 60_000 };
+}
+
 export async function captureStartPriceSnapshot(params: {
   windowId: string;
   pair: MarketPair;

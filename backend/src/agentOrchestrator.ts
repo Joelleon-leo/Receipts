@@ -8,6 +8,7 @@ import {
   captureEndPriceSnapshot,
   captureStartPriceSnapshot,
   gradeAllFromMirrorNode,
+  scheduleLiveForecastWindow,
 } from "./grader.js";
 import { buildHashScanTopicUrl, ensureHcsTopicId } from "./hcs.js";
 import { getHederaBalances } from "./saucerswap.js";
@@ -218,6 +219,12 @@ export async function executeAgentChatCommand(
       topicId,
     });
     operation = routed.operation;
+    if (routed.operation === "BUYER_TRADE" && ctx.pair && routed.pair !== ctx.pair) {
+      throw new Error("The requested pair differs from the selected market. Update the market and resubmit.");
+    }
+    if (routed.operation === "BUYER_TRADE" && ctx.tradeAmount !== undefined && routed.tradeAmount > ctx.tradeAmount) {
+      throw new Error("The requested trade exceeds the displayed budget. Update the budget and resubmit.");
+    }
     pair = routed.pair;
     tradeAmount = routed.tradeAmount;
     venuePreference = routed.venuePreference;
@@ -297,7 +304,7 @@ export async function executeAgentChatCommand(
       );
 
       await new Promise((r) => setTimeout(r, 2500));
-      const summaries = await gradeAllFromMirrorNode(topicId, { nowMs: now + 10_000 });
+      const summaries = await gradeAllFromMirrorNode(topicId);
       const fakeSummary = summaries.find((s) => s.sellerId === "fakealpha");
       let ensTxUrl: string | null = null;
       if (fakeSummary) {
@@ -329,19 +336,18 @@ export async function executeAgentChatCommand(
     if (operation === "RUN_GRADED_ROUND") {
       pushStep(
         "UNISWAP_ORACLE",
-        "Sampling 3 live Uniswap ETH/USDC order-flow ticks before window opens..."
+        `Sampling live ${pair} quotes before the window opens...`
       );
-      const feed = await fetchLiveMarketFeed("ETH/USDC");
+      const feed = await fetchLiveMarketFeed(pair);
       const now = Date.now();
       const windowId = `LIVE-RND-${now}`;
-      const windowStartMs = now + 22_000;
-      const windowEndMs = windowStartMs + 10_000;
+      const { windowStartMs, windowEndMs } = scheduleLiveForecastWindow(now);
 
       const momCommit = await commitSellerPrediction({
         topicId,
         sellerId: "momentum",
         windowId,
-        pair: "ETH/USDC",
+        pair,
         recentPrices: feed.recentPrices,
         marketContext: feed.marketContext,
         windowStartMs,
@@ -351,7 +357,7 @@ export async function executeAgentChatCommand(
         topicId,
         sellerId: "random",
         windowId,
-        pair: "ETH/USDC",
+        pair,
         recentPrices: feed.recentPrices,
         marketContext: feed.marketContext,
         windowStartMs,
@@ -359,31 +365,32 @@ export async function executeAgentChatCommand(
       });
       pushStep(
         "HCS_COMMITS",
-        `Committed SHA-256 predictions for momentum & random before ${windowId} opened.`,
+        `Submitted SHA-256 predictions for momentum and random. The forecast opens at ${new Date(windowStartMs).toISOString()}.`,
         momCommit.commitTx.hashScanTxUrl
       );
 
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, windowStartMs - Date.now())));
       await captureStartPriceSnapshot({
         windowId,
-        pair: "ETH/USDC",
+        pair,
         windowStartMs,
         windowEndMs,
       });
 
-      pushStep("MARKET_WINDOW", "Waiting 8s for live Ethereum block & Uniswap price movement...");
-      await new Promise((r) => setTimeout(r, 8_000));
+      pushStep("MARKET_WINDOW", "Waiting for the declared closing observation...");
+      await new Promise((r) => setTimeout(r, Math.max(0, windowEndMs - Date.now())));
       const endSnap = await captureEndPriceSnapshot(windowId);
 
       await revealSellerPrediction({ topicId, sellerId: "momentum", windowId });
       await revealSellerPrediction({ topicId, sellerId: "random", windowId });
       pushStep(
         "HCS_REVEALS",
-        `Uniswap moved $${endSnap.startPriceUsd.toFixed(4)} -> $${(endSnap.endPriceUsd ?? endSnap.startPriceUsd).toFixed(4)}. Both reveals verified on HCS.`,
+        `${pair} moved ${endSnap.startPriceUsd.toFixed(4)} -> ${(endSnap.endPriceUsd ?? endSnap.startPriceUsd).toFixed(4)}. Both reveals submitted to HCS.`,
         topicUrl
       );
 
       await new Promise((r) => setTimeout(r, 2500));
-      const summaries = await gradeAllFromMirrorNode(topicId, { nowMs: windowEndMs + 10_000 });
+      const summaries = await gradeAllFromMirrorNode(topicId);
       let lastEnsUrl: string | null = null;
       for (const s of summaries.filter((x) => x.sellerId !== "fakealpha")) {
         const sync = await syncSellerRecordsToEns({ summary: s });
@@ -396,7 +403,7 @@ export async function executeAgentChatCommand(
       }
 
       const mom = summaries.find((s) => s.sellerId === "momentum");
-      const fullReply = `Live graded round ${windowId} finished: Uniswap ETH/USDC $${endSnap.startPriceUsd.toFixed(4)} -> $${(endSnap.endPriceUsd ?? endSnap.startPriceUsd).toFixed(4)}. Momentum is ${mom?.verifiedWinRate ?? 0}% (${mom?.status ?? "ACTIVE"}).`;
+      const fullReply = `Live graded round ${windowId} finished: ${pair} ${endSnap.startPriceUsd.toFixed(4)} -> ${(endSnap.endPriceUsd ?? endSnap.startPriceUsd).toFixed(4)}. Momentum is ${mom?.totalGraded ? mom.verifiedWinRate + "%" : "unscored"}.`;
       const doneTask = upsertStoredTask({
         ...baseTask,
         status: "COMPLETED",
@@ -462,6 +469,7 @@ export async function executeAgentChatCommand(
 
     const saved = upsertStoredTask({
       ...baseTask,
+      ...(buyerResult.decisionId ? { decisionId: buyerResult.decisionId } : {}),
       status: buyerResult.status,
       updatedAtIso: new Date().toISOString(),
       durationMs: Date.now() - startedAt,
@@ -475,6 +483,14 @@ export async function executeAgentChatCommand(
       decisionAuditTxUrl: buyerResult.decisionAuditTx?.hashScanTxUrl ?? null,
       ensExplorerUrl: buyerResult.selectedSeller?.ensAppUrl ?? null,
       guardrailReason: buyerResult.guardrailReason,
+      ...(buyerResult.walletSnapshotBefore
+        ? { walletSnapshotBefore: buyerResult.walletSnapshotBefore }
+        : {}),
+      ...(buyerResult.walletSnapshotAfter
+        ? { walletSnapshotAfter: buyerResult.walletSnapshotAfter }
+        : {}),
+      ...(buyerResult.policyChecks ? { policyChecks: buyerResult.policyChecks } : {}),
+      ...(buyerResult.executionReceipt ? { executionReceipt: buyerResult.executionReceipt } : {}),
       ...(buyerResult.status === "NEEDS_HUMAN_APPROVAL"
         ? {
             humanApprovalParams: {
@@ -504,6 +520,9 @@ export async function executeAgentChatCommand(
       updatedAtIso: new Date().toISOString(),
       durationMs: Date.now() - startedAt,
       summary: errMsg,
+      x402TxUrl: steps.find(step => step.step === "SIGNAL_UNLOCKED")?.txUrl ?? null,
+      saucerSwapTxUrl: steps.find(step => step.step === "SAUCERSWAP_CONFIRMED")?.txUrl ?? null,
+      uniswapTxUrl: steps.find(step => step.step === "UNISWAP_CONFIRMED")?.txUrl ?? null,
       steps,
     });
     throw err;

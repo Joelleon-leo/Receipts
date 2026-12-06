@@ -18,11 +18,14 @@ import {
   type VenuePreference,
 } from "./buyerAgent.js";
 import { getEnsParentDomain, getX402Config } from "./config.js";
-import { resolveAllSellersFromEns, syncSellerRecordsToEns } from "./ens.js";
+import { initDatabase, isDatabaseConnected, isDatabaseEnabled } from "./db.js";
+import { lookupEnsRecords, resolveAllSellersFromEns, syncSellerRecordsToEns } from "./ens.js";
 import {
+  readWindowSnapshots,
   captureEndPriceSnapshot,
   captureStartPriceSnapshot,
   gradeAllFromMirrorNode,
+  scheduleLiveForecastWindow,
 } from "./grader.js";
 import {
   buildHashScanTopicUrl,
@@ -39,12 +42,15 @@ import {
   simulateFakeAlphaBackdatedCommit,
   type StoredSignalSecret,
 } from "./sellers.js";
+import { getHederaBalances } from "./saucerswap.js";
+import { getBaseSepoliaBalances } from "./uniswap.js";
 import { getAllAgentTasks, upsertStoredTask } from "./taskStore.js";
 import type {
   AgentTaskOperation,
   HcsAgentDecisionPayload,
   MarketPair,
   SellerId,
+  WalletBalancesSnapshot,
 } from "./types.js";
 
 async function getOrCommitActiveSignal(
@@ -86,6 +92,7 @@ async function getOrCommitActiveSignal(
 }
 
 export async function createX402App(): Promise<Express> {
+  await initDatabase();
   const x402Cfg = getX402Config();
   const payToAccount = await ensureSellerTreasuryAccount();
   const sellerConfigs = getSellerConfigs();
@@ -93,6 +100,17 @@ export async function createX402App(): Promise<Express> {
   const app = express();
   app.use(cors({ exposedHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-PAYMENT-RESPONSE"] }));
   app.use(express.json());
+
+  // Keep local signing routes off-limits to unrelated websites in the browser.
+  app.use("/api", (req, res, next) => {
+    const origin = req.get("origin");
+    if (req.method === "POST" && origin && origin !== process.env.RECEIPTS_WEB_ORIGIN &&
+        !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin)) {
+      res.status(403).json({ error: "This website cannot submit commands to the gateway." });
+      return;
+    }
+    next();
+  });
 
   const facilitatorClient = new HTTPFacilitatorClient({
     url: x402Cfg.facilitatorUrl,
@@ -103,22 +121,6 @@ export async function createX402App(): Promise<Express> {
     HEDERA_TESTNET_CAIP2,
     new ExactHederaScheme()
   );
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      await resourceServer.initialize();
-      break;
-    } catch (err) {
-      if (attempt === 1) {
-        console.warn(
-          "[x402] Facilitator warm-up timed out on startup (will lazy-sync on paid route hit):",
-          err instanceof Error ? err.message : err
-        );
-      } else {
-        await new Promise((r) => setTimeout(r, 800));
-      }
-    }
-  }
-
   const buildRouteConfig = (sellerId: SellerId): RouteConfig => ({
     accepts: {
       scheme: "exact",
@@ -140,8 +142,6 @@ export async function createX402App(): Promise<Express> {
     "GET /api/signal/fakealpha": buildRouteConfig("fakealpha"),
   };
 
-  app.use(paymentMiddleware(routes, resourceServer));
-
   // Public health check (free)
   app.get(["/health", "/api/health"], async (_req: Request, res: Response) => {
     const topicId = await ensureHcsTopicId();
@@ -154,6 +154,10 @@ export async function createX402App(): Promise<Express> {
       priceHbar: x402Cfg.priceHbar,
       hcsTopicId: topicId,
       ensParentDomain: getEnsParentDomain(),
+      database: {
+        enabled: isDatabaseEnabled(),
+        connected: isDatabaseConnected(),
+      },
     });
   });
 
@@ -188,14 +192,60 @@ export async function createX402App(): Promise<Express> {
     }
   });
 
+  app.get("/api/ens", async (req, res) => {
+    const name = req.query.name;
+    if (typeof name !== "string" || name.length > 255 || !name.endsWith(".eth")) {
+      res.status(400).json({ error: "Enter a .eth name." });
+      return;
+    }
+    try {
+      const profile = await lookupEnsRecords(name);
+      if (!profile.resolverAddress) {
+        res.status(404).json({ error: "No Sepolia resolver returned for this name." });
+        return;
+      }
+      res.json(profile);
+    } catch {
+      res.status(503).json({ error: "Could not resolve this name on Sepolia." });
+    }
+  });
+
+  app.get("/api/benchmarks", (_req, res) => {
+    res.json({ source: "Gateway-captured quotes", snapshots: readWindowSnapshots() });
+  });
+
   // Full live marketplace state: Sepolia ENS profiles + Hedera Mirror Node graded history + AI audit logs
   app.get("/api/marketplace", async (_req: Request, res: Response) => {
     try {
       const topicId = await ensureHcsTopicId();
-      const [ensProfiles, mirrorMessages] = await Promise.all([
+      const [ensProfiles, mirrorMessages, baseBal, hederaBal] = await Promise.all([
         resolveAllSellersFromEns(),
-        fetchMirrorTopicMessages(topicId, { limit: 100, order: "asc" }),
+        fetchMirrorTopicMessages(topicId, { limit: 100, order: "asc", maxPages: Infinity }),
+        getBaseSepoliaBalances().catch(() => null),
+        getHederaBalances().catch(() => null),
       ]);
+      const wallets: WalletBalancesSnapshot = {
+        capturedAtIso: new Date().toISOString(),
+        ...(baseBal
+          ? {
+              baseSepolia: {
+                address: baseBal.address,
+                ethFormatted: baseBal.ethFormatted,
+                usdcFormatted: baseBal.usdcFormatted,
+                wethFormatted: baseBal.wethFormatted,
+              },
+            }
+          : {}),
+        ...(hederaBal
+          ? {
+              hederaTestnet: {
+                accountId: hederaBal.accountId,
+                hbarFormatted: hederaBal.hbarFormatted,
+                sauceFormatted: hederaBal.sauceFormatted,
+              },
+            }
+          : {}),
+      };
       const gradedSummaries = await gradeAllFromMirrorNode(topicId, {
         messages: mirrorMessages,
       });
@@ -225,6 +275,7 @@ export async function createX402App(): Promise<Express> {
         hcsTopicId: topicId,
         hashScanTopicUrl: buildHashScanTopicUrl(topicId),
         payToAccount,
+        wallets,
         sellers,
         decisionLogs,
       });
@@ -254,7 +305,7 @@ export async function createX402App(): Promise<Express> {
       });
 
       await new Promise((resolve) => setTimeout(resolve, 2500));
-      const summaries = await gradeAllFromMirrorNode(topicId, { nowMs: now + 10_000 });
+      const summaries = await gradeAllFromMirrorNode(topicId);
       const fakeSummary = summaries.find((s) => s.sellerId === "fakealpha");
       let ensSyncTx: { ensName: string; txHash: string; explorerUrl: string } | null = null;
       if (fakeSummary) {
@@ -284,15 +335,7 @@ export async function createX402App(): Promise<Express> {
       const feed = await fetchLiveMarketFeed("ETH/USDC");
       const now = Date.now();
       const windowId = `LIVE-RND-${now}`;
-      const windowStartMs = now + 22_000;
-      const windowEndMs = windowStartMs + 10_000;
-
-      await captureStartPriceSnapshot({
-        windowId,
-        pair: "ETH/USDC",
-        windowStartMs,
-        windowEndMs,
-      });
+      const { windowStartMs, windowEndMs } = scheduleLiveForecastWindow(now);
 
       await commitSellerPrediction({
         topicId,
@@ -315,14 +358,22 @@ export async function createX402App(): Promise<Express> {
         windowEndMs,
       });
 
-      await new Promise((resolve) => setTimeout(resolve, 6_000));
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, windowStartMs - Date.now())));
+      await captureStartPriceSnapshot({
+        windowId,
+        pair: "ETH/USDC",
+        windowStartMs,
+        windowEndMs,
+      });
+
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, windowEndMs - Date.now())));
       const endSnap = await captureEndPriceSnapshot(windowId);
 
       await revealSellerPrediction({ topicId, sellerId: "momentum", windowId });
       await revealSellerPrediction({ topicId, sellerId: "random", windowId });
 
       await new Promise((resolve) => setTimeout(resolve, 2_500));
-      const summaries = await gradeAllFromMirrorNode(topicId, { nowMs: windowEndMs + 10_000 });
+      const summaries = await gradeAllFromMirrorNode(topicId);
 
       const ensUpdates = [];
       for (const s of summaries.filter((x) => x.sellerId !== "fakealpha")) {
@@ -508,7 +559,15 @@ export async function createX402App(): Promise<Express> {
     }
   });
 
-  // x402-protected signal endpoints (requires real Blocky402 settlement on hedera:testnet)
+  // x402-protected signal endpoints (mounted after public routes so Blocky402 warm-up never blocks /api/marketplace)
+  let protectSignal: ReturnType<typeof paymentMiddleware> | undefined;
+  app.use((req, res, next) => {
+    if (req.method !== "GET" || !req.path.startsWith("/api/signal/")) {
+      return next();
+    }
+    protectSignal ??= paymentMiddleware(routes, resourceServer);
+    return protectSignal(req, res, next);
+  });
   app.get("/api/signal/:seller", async (req: Request, res: Response) => {
     const sellerParam = String(req.params.seller ?? "").toLowerCase() as SellerId;
     if (sellerParam !== "momentum" && sellerParam !== "random" && sellerParam !== "fakealpha") {
@@ -558,8 +617,16 @@ export async function startX402Server(port = Number(process.env.PORT || 3001)): 
   baseUrl: string;
 }> {
   const app = await createX402App();
-  return new Promise((resolve) => {
-    const server = app.listen(port, () => {
+  return new Promise((resolve, reject) => {
+    const host = process.env.RECEIPTS_BIND_HOST || "127.0.0.1";
+    const server = app.listen(port, host, (error?: Error) => {
+      if (error) {
+        if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
+          console.error(`[gateway] ${host}:${port} is already in use. Check the existing listener or set PORT to a free port.`);
+        }
+        reject(error);
+        return;
+      }
       const address = server.address();
       const actualPort = typeof address === "object" && address ? address.port : port;
       resolve({
@@ -579,8 +646,12 @@ function pathCompare(a: string, b: string): boolean {
 }
 
 if (isDirectEntry) {
+  process.on("uncaughtExceptionMonitor", (error, origin) => {
+    console.error(`[gateway] Fatal ${origin}:`, error);
+  });
   startX402Server()
-    .then(({ port, baseUrl }) => {
+    .then(({ server, port, baseUrl }) => {
+      server.once("close", () => console.warn(`[gateway] HTTP listener closed on port ${port}.`));
       console.log(`🚀 Receipts Backend + x402 Server listening at ${baseUrl} (port ${port})`);
       console.log(`   Protected x402 routes: GET /api/signal/momentum | /random | /fakealpha`);
       console.log(`   Dashboard APIs: GET /api/marketplace | POST /api/buyer/run | POST /api/cheater/simulate`);
