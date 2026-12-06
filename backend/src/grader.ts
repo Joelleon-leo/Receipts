@@ -291,8 +291,8 @@ export async function gradeAllFromMirrorNode(
 
     const totalGraded = graded.length;
     const verifiedWinRate = totalGraded > 0 ? Math.round((wins / totalGraded) * 100) : 0;
-    const status =
-      cheatCount > 0 || (totalGraded >= 3 && verifiedWinRate < 50) ? "PRUNED" : "ACTIVE";
+    // Apply accuracy policy per market at purchase time. Pruning records integrity failures.
+    const status = cheatCount > 0 ? "PRUNED" : "ACTIVE";
 
     return {
       sellerId,
