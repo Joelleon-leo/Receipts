@@ -230,12 +230,12 @@ export async function runBuyerAgent(
   }> = [];
 
   for (const p of profiles) {
-    const check = evaluateSellerEligibility(p, policy);
     const summary = summaries.find(row => row.sellerId === p.sellerId);
     const rounds = summary?.history.filter(row => row.pair === input.pair &&
       ["WIN", "LOSS", "AUTO_LOSS_NO_REVEAL"].includes(row.verdict)) ?? [];
     const wins = rounds.filter(row => row.verdict === "WIN").length;
     const pairAccuracy = rounds.length ? 100 * wins / rounds.length : 0;
+    const check = evaluateSellerEligibility({ ...p, verifiedWinRate: p.verifiedWinRate == null ? null : pairAccuracy }, policy);
     let reason: string | undefined;
     if (summary?.cheatCount) {
       reason = `HCS history contains ${summary.cheatCount} integrity flag(s).`;
@@ -261,9 +261,8 @@ export async function runBuyerAgent(
     b.scoredRounds - a.scoredRounds ||
     a.profile.ensName.localeCompare(b.profile.ensName));
   const leader = eligibleSellers[0];
-  const topProfiles = leader ? eligibleSellers
-    .filter(s => s.pairAccuracy === leader.pairAccuracy && s.scoredRounds === leader.scoredRounds)
-    .map(s => s.profile) : [];
+  const leaders = leader ? eligibleSellers
+    .filter(s => s.pairAccuracy === leader.pairAccuracy && s.scoredRounds === leader.scoredRounds) : [];
   let groqPlan: GroqSelectionPlan = {
     selectedEnsName: leader?.profile.ensName ?? null,
     reasoning: leader
@@ -275,7 +274,7 @@ export async function runBuyerAgent(
     emit("GROQ_EVALUATION", `Top eligible ${input.pair} score: ${leader.pairAccuracy.toFixed(1)}% across ${leader.scoredRounds} scored round(s).`);
     try {
       groqPlan = await selectSellerWithGroq({
-        profiles: topProfiles,
+        profiles: leaders.map(s => ({ ...s.profile, verifiedWinRate: s.pairAccuracy })),
         pair: input.pair,
         tradeAmount: input.tradeAmount,
         policy,
@@ -285,12 +284,10 @@ export async function runBuyerAgent(
       emit("GROQ_REASONED", "Groq selection unavailable. Applying the verified seller ranking.");
     }
   }
-  const selectedSeller =
-    topProfiles.find((p) => p.ensName === groqPlan.selectedEnsName) ??
-    leader?.profile ??
-    null;
+  const selected = leaders.find(s => s.profile.ensName === groqPlan.selectedEnsName) ?? leader;
+  const selectedSeller = selected?.profile;
 
-  if (!selectedSeller || !selectedSeller.endpoint) {
+  if (!selected || !selectedSeller?.endpoint) {
     const refusal = `No seller qualifies for ${input.pair}. The buyer stopped before purchasing a signal.`;
     emit("ABORTED", refusal);
     for (const seller of rejectedSellers) {
@@ -326,10 +323,11 @@ export async function runBuyerAgent(
       guardrailReason: refusal,
     };
   }
+  const selectedAccuracy = selected.pairAccuracy;
 
   emit(
     "SELLER_SELECTED",
-    `Selected ${selectedSeller.ensName} (${selectedSeller.verifiedWinRate}% verified). Rejected: ${rejectedSellers.map((r) => `${r.ensName} (${r.reason})`).join("; ")}`,
+    `Selected ${selectedSeller.ensName} (${selectedAccuracy.toFixed(1)}% verified for ${input.pair}). Rejected: ${rejectedSellers.map((r) => `${r.ensName} (${r.reason})`).join("; ")}`,
     selectedSeller.ensAppUrl
   );
 
@@ -426,7 +424,7 @@ export async function runBuyerAgent(
   const guardrailDecision = evaluateTradeGuardrails({
     pair: input.pair,
     tradeAmount: input.tradeAmount,
-    sellerVerifiedWinRate: selectedSeller.verifiedWinRate ?? 0,
+    sellerVerifiedWinRate: selectedAccuracy,
     estimatedSlippagePct,
     policy,
     humanApproved: Boolean(input.humanApproved),
@@ -441,7 +439,7 @@ export async function runBuyerAgent(
     {
       label: `Verified accuracy >= ${policy.minVerifiedWinRate}%`,
       passed: guardrailDecision.checks.minWinRatePassed,
-      detail: `${selectedSeller.verifiedWinRate ?? 0}% verified`,
+      detail: `${selectedAccuracy.toFixed(1)}% verified for ${input.pair}`,
     },
     {
       label: `Trade size <= ${effectiveCap} ${unitLabel}`,

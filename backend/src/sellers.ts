@@ -8,7 +8,7 @@ import {
   postCommitToHcs,
   postRevealToHcs,
 } from "./hcs.js";
-import { getSaucerSwapQuote } from "./saucerswap.js";
+import { readHbarSauceBenchmark } from "./saucerswap.js";
 import { fetchUniswapEthUsdcPrice } from "./uniswap.js";
 import type {
   Direction,
@@ -121,7 +121,7 @@ export interface LiveMarketFeed {
 /**
  * Fetches same-source live market ticks matching the prediction horizon:
  *   - ETH/USDC: 3 spaced Uniswap /quote samples (~10s Ethereum block order-flow)
- *   - HBAR/SAUCE: Coinbase HBAR-USD spot + 1m trend
+ *   - HBAR/SAUCE: live SaucerSwap mainnet quotes
  */
 export async function fetchLiveMarketFeed(
   pair: MarketPair,
@@ -154,12 +154,9 @@ export async function fetchLiveMarketFeed(
     };
   }
 
-  const first = Number((await getSaucerSwapQuote(1)).expectedSauceFormatted);
+  const first = await readHbarSauceBenchmark();
   await new Promise((resolve) => setTimeout(resolve, options.quick ? 800 : 1500));
-  const second = Number((await getSaucerSwapQuote(1)).expectedSauceFormatted);
-  if (![first, second].every(price => Number.isFinite(price) && price > 0)) {
-    throw new Error("Missing SAUCE per HBAR quotes.");
-  }
+  const second = await readHbarSauceBenchmark();
   return { recentPrices: [first, second], marketContext: {} };
 
 }

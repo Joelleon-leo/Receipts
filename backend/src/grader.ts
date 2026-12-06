@@ -9,7 +9,7 @@ import {
   getSellerIds,
   verifyCommitAndReveal,
 } from "./hcs.js";
-import { getSaucerSwapQuote } from "./saucerswap.js";
+import { getSaucerSwapQuote, HBAR_SAUCE_BENCHMARK, readHbarSauceBenchmark } from "./saucerswap.js";
 import { getSellerConfigs } from "./sellers.js";
 import type {
   Direction,
@@ -54,10 +54,10 @@ export function saveWindowSnapshot(snapshot: WindowPriceSnapshot): void {
  * Snapshots real neutral starting market price via Uniswap Trading API (for ETH/USDC)
  * or live market spot (for HBAR/SAUCE).
  */
-export function scheduleLiveForecastWindow(nowMs = Date.now()) {
+export function scheduleLiveForecastWindow(nowMs = Date.now(), pair: MarketPair = "ETH/USDC") {
   // Both HCS commits need time to reach consensus before sampling the opening quote.
   const windowStartMs = nowMs + 90_000;
-  return { windowStartMs, windowEndMs: windowStartMs + 60_000 };
+  return { windowStartMs, windowEndMs: windowStartMs + (pair === "HBAR/SAUCE" ? 180_000 : 60_000) };
 }
 
 export async function captureStartPriceSnapshot(params: {
@@ -81,9 +81,7 @@ export async function captureStartPriceSnapshot(params: {
     return snap;
   }
 
-  const q = await getSaucerSwapQuote(1);
-  const saucePerHbar = Number(q.expectedSauceFormatted);
-  if (!Number.isFinite(saucePerHbar) || saucePerHbar <= 0) throw new Error("Missing SAUCE per HBAR opening quote.");
+  const saucePerHbar = await readHbarSauceBenchmark();
   const snap: WindowPriceSnapshot = {
     windowId: params.windowId,
     pair: params.pair,
@@ -91,7 +89,7 @@ export async function captureStartPriceSnapshot(params: {
     windowEndMs: params.windowEndMs,
     startCapturedAtIso: new Date().toISOString(),
     startPriceUsd: saucePerHbar,
-    priceSource: "SaucerSwap Testnet V1 Router (SAUCE per HBAR)",
+    priceSource: HBAR_SAUCE_BENCHMARK,
   };
   saveWindowSnapshot(snap);
   return snap;
@@ -114,8 +112,9 @@ export async function captureEndPriceSnapshot(
   }
 
   if (snap.priceSource.includes("SaucerSwap")) {
-    const q = await getSaucerSwapQuote(1);
-    const saucePerHbar = Number(q.expectedSauceFormatted);
+    const saucePerHbar = snap.priceSource === HBAR_SAUCE_BENCHMARK
+      ? await readHbarSauceBenchmark()
+      : Number((await getSaucerSwapQuote(1)).expectedSauceFormatted);
     if (Number.isFinite(saucePerHbar) && saucePerHbar > 0) {
       const updated: WindowPriceSnapshot = { ...snap, endCapturedAtIso: new Date().toISOString(), endPriceUsd: saucePerHbar };
       saveWindowSnapshot(updated);

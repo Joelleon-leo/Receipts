@@ -30,6 +30,29 @@ const SAUCERSWAP_ROUTER_ABI = parseAbi([
   "function swapExactTokensForETH(uint amountIn, uint amountOutMin, address[] path, address to, uint deadline) returns (uint[] amounts)",
 ]);
 
+export const HBAR_SAUCE_BENCHMARK = "SaucerSwap Mainnet V1 Router (SAUCE per HBAR)";
+const mainnetQuoteClient = createPublicClient({
+  transport: http("https://mainnet.hashio.io/api", { timeout: 12_000, retryCount: 1 }),
+});
+
+export async function readHbarSauceBenchmark(): Promise<number> {
+  const amounts = await mainnetQuoteClient.readContract({
+    // SaucerSwap V1 mainnet router 0.0.3045981, WHBAR 0.0.1456986, and SAUCE 0.0.731861.
+    address: `0x${(3_045_981).toString(16).padStart(40, "0")}`,
+    abi: SAUCERSWAP_ROUTER_ABI,
+    functionName: "getAmountsOut",
+    args: [100_000_000n, [
+      `0x${(1_456_986).toString(16).padStart(40, "0")}`,
+      `0x${(731_861).toString(16).padStart(40, "0")}`,
+    ]],
+  });
+  const saucePerHbar = Number(amounts[1] ?? 0n) / 1_000_000;
+  if (!Number.isFinite(saucePerHbar) || saucePerHbar <= 0) {
+    throw new Error("Missing mainnet SAUCE per HBAR benchmark quote.");
+  }
+  return saucePerHbar;
+}
+
 export interface HederaAccountBalances {
   accountId: string;
   hbarTinybars: bigint;

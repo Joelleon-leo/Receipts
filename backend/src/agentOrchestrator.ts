@@ -341,7 +341,7 @@ export async function executeAgentChatCommand(
       const feed = await fetchLiveMarketFeed(pair);
       const now = Date.now();
       const windowId = `LIVE-RND-${now}`;
-      const { windowStartMs, windowEndMs } = scheduleLiveForecastWindow(now);
+      const { windowStartMs, windowEndMs } = scheduleLiveForecastWindow(now, pair);
 
       const momCommit = await commitSellerPrediction({
         topicId,
