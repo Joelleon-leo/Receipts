@@ -34,7 +34,7 @@ const HOW_IT_WORKS_STEPS = [
 ];
 type Section = typeof sections[number]["name"];
 type Profile = { saved: string[]; pair: MarketPair };
-const initialProfile: Profile = { saved: [], pair: "HBAR/SAUCE" };
+const initialProfile: Profile = { saved: [], pair: "ETH/USDC" };
 function formatTime(value: string) {
   return new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
@@ -148,7 +148,8 @@ export default function ResearchDesk() {
         <span><PanelTop size={15}/> Research desk <b>/</b> {section}</span>
       </header>
       {section === "DeFi agent" ? (
-        <ReceiptsDashboard gateway={gateway}/>
+        <ReceiptsDashboard gateway={gateway} pair={profile.pair}
+          onPairChange={pair => setProfile(current => ({ ...current, pair }))}/>
       ) : <div className="desk-content">
       {section==="Overview" ? <div className="desk-hero"><div className="hero-copy"><div className="desk-overline"><span/> Signal intelligence</div><h1>Research desk<span>.</span></h1><p>Evaluate signal providers before giving an agent a budget.</p><button onClick={()=>go("Providers")}>Explore providers <ArrowRight size={16}/></button><button onClick={()=>go("DeFi agent")}>Open DeFi agent <ArrowRight size={16}/></button></div>
         <div className="receipt-art"><div className="receipt-back"/><div className="desk-ticket"><div><ReceiptText size={18}/><b>RECEIPTS</b><Fingerprint size={24}/></div><small>Forecast evidence</small><strong>{profile.pair}</strong><div className="ticket-rule"/><div><small>Commit</small><code>{latest ? "#"+latest.commitSequenceNumber : "—"}</code></div><div><small>Verdict</small><code>{latest?.verdict.replaceAll("_"," ") ?? "Awaiting evidence"}</code></div><div className="ticket-bars" aria-hidden="true"/></div></div>

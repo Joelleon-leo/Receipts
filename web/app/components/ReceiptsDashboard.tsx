@@ -53,14 +53,17 @@ function defaultTradePrompt(pair: ChatPolicyContext["pair"]) {
   return `Find the highest-scoring eligible ${pair} seller using verified forecasts. Pay up to 0.05 HBAR for one signal, then follow its direction with one testnet swap on ${venue} within my spending policy. Show the payment and swap receipts, or explain why the trade stopped.`;
 }
 
-export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: string }) {
+export default function ReceiptsDashboard({ gateway: BACKEND_URL, pair, onPairChange }: {
+  gateway: string;
+  pair: ChatPolicyContext["pair"];
+  onPairChange: (pair: ChatPolicyContext["pair"]) => void;
+}) {
   const [market, setMarket] = useState<MarketplaceState | null>(null);
   const [tasks, setTasks] = useState<AgentTaskRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [policy, setPolicy] = useState<ChatPolicyContext>({
-    pair: "ETH/USDC",
+  const [policy, setPolicy] = useState<Omit<ChatPolicyContext, "pair">>({
     venuePreference: "AUTO",
     minVerifiedWinRate: 65,
     tradeAmount: 1,
@@ -121,6 +124,7 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: s
 
       const mergedContext = {
         ...policy,
+        pair,
         ...(params.contextOverrides ?? {}),
       };
 
@@ -260,7 +264,7 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: s
         setIsRunning(false);
       }
     },
-    [isRunning, policy, refreshAll, BACKEND_URL]
+    [isRunning, policy, pair, refreshAll, BACKEND_URL]
   );
 
   const handleApproveTask = useCallback(
@@ -300,10 +304,10 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: s
 
   const latest = turns.at(-1);
   const task = latest?.task;
-  const unit = policy.pair === "ETH/USDC" ? "USDC" : "HBAR";
+  const unit = pair === "ETH/USDC" ? "USDC" : "HBAR";
   const busy = isRunning || loading || refreshing;
   const [customPrompt, setCustomPrompt] = useState<string | null>(null);
-  const prompt = customPrompt ?? defaultTradePrompt(policy.pair);
+  const prompt = customPrompt ?? defaultTradePrompt(pair);
   return <div className="desk-content">
     <div className="desk-page-title"><div className="desk-overline"><span/> Testnet operator</div><h1>DeFi agent<em>.</em></h1><p>Set the research and trade limits for this gateway’s signing accounts.</p></div>
     {(loading || refreshing) && <p role="status" className="desk-notice">Loading gateway balances and seller evidence…</p>}
@@ -316,7 +320,7 @@ export default function ReceiptsDashboard({ gateway: BACKEND_URL }: { gateway: s
         });}}>
           <label>Ask the agent<textarea required maxLength={1500} rows={4} disabled={busy} value={prompt} onChange={e=>setCustomPrompt(e.target.value)} className="mt-2 block w-full rounded border border-stone-300 bg-white p-3"/></label>
           {customPrompt !== null && <button type="button" disabled={busy} onClick={()=>setCustomPrompt(null)}>Reset to trade prompt</button>}
-          <label>Market<select disabled={busy} value={policy.pair} onChange={e=>setPolicy({...policy,pair:e.target.value as ChatPolicyContext["pair"]})}><option>HBAR/SAUCE</option><option>ETH/USDC</option></select></label>
+          <label>Market<select disabled={busy} value={pair} onChange={e=>onPairChange(e.target.value as ChatPolicyContext["pair"])}><option>ETH/USDC</option><option>HBAR/SAUCE</option></select></label>
           <label>Trade budget ({unit})<input type="number" min="0.01" max={policy.maxTradeCap} step="0.01" required disabled={busy} value={policy.tradeAmount || ""} onChange={e=>setPolicy({...policy,tradeAmount:Number(e.target.value)})}/></label>
           <label>Minimum directional accuracy (%)<input type="number" min="0" max="100" required disabled={busy} value={policy.minVerifiedWinRate} onChange={e=>setPolicy({...policy,minVerifiedWinRate:Number(e.target.value)})}/></label>
           <label>Require approval above ({unit})<input type="number" min="0" max={policy.maxTradeCap} step="0.01" required disabled={busy} value={policy.humanApprovalThreshold} onChange={e=>setPolicy({...policy,humanApprovalThreshold:Number(e.target.value)})}/></label>
