@@ -15,3 +15,6 @@ out/
 # Local runtime state / generated keys
 backend/data/
 *.log
+
+# Local demo video exports
+/Receipts-*.mp4
